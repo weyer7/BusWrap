@@ -25,12 +25,132 @@
 
 
 import sys
-import math
-import yaml
+import re
 import json
-import copy
+import argparse
+from pathlib import Path
+from contextlib import redirect_stdout
 
-IP  =   None
+try:
+    import yaml
+except ImportError as exc:  # pragma: no cover - depends on local environment
+    raise SystemExit("PyYAML is required. Install it with: python -m pip install pyyaml") from exc
+
+IP = None
+
+# Generator configuration. These are reset from the input file for each run.
+BUS_AW = 16
+INT_REG_OFF = 0xFF00
+FIFO_REG_OFF = 0xFE00
+CLK_GATE_OFF = INT_REG_OFF + 0x10
+IC_OFF = 0x0C + INT_REG_OFF
+RIS_OFF = 0x08 + INT_REG_OFF
+IM_OFF = 0x00 + INT_REG_OFF
+MIS_OFF = 0x04 + INT_REG_OFF
+FLUSH_OFF = 0x8 + FIFO_REG_OFF
+THRESHOLD_OFF = 0x4 + FIFO_REG_OFF
+LEVEL_OFF = 0x0 + FIFO_REG_OFF
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+
+
+class ConfigError(ValueError):
+    """A user-facing configuration or generation error."""
+
+
+def _error(message):
+    raise ConfigError(message)
+
+
+def _identifier(value, where):
+    if not isinstance(value, str) or not _IDENTIFIER_RE.match(value):
+        _error(f"{where}: expected a valid Verilog identifier, got {value!r}.")
+    return value
+
+
+def _clock_gated():
+    clock = IP.get("clock", {})
+    if clock is None:
+        return False
+    if not isinstance(clock, dict):
+        _error("clock must be a mapping with name, reset-independent settings, and optional gated.")
+    value = clock.get("gated", False)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("yes", "true", "1", "on"):
+            return True
+        if normalized in ("no", "false", "0", "off", ""):
+            return False
+    _error("clock.gated must be a boolean or one of yes/no, true/false, 1/0.")
+
+
+def _power_pins():
+    """Return wrapper power-pin names; retain the legacy VPWR/VGND defaults."""
+    power = IP.get("power")
+    if power is None:
+        return {"supply": "VPWR", "ground": "VGND"}
+    if not isinstance(power, dict):
+        _error("power must be a mapping with 'supply' and 'ground' names.")
+    missing = [key for key in ("supply", "ground") if key not in power]
+    if missing:
+        _error("power is missing required key(s): " + ", ".join(missing))
+    return {
+        "supply": _identifier(power["supply"], "power.supply"),
+        "ground": _identifier(power["ground"], "power.ground"),
+    }
+
+
+def _explicit_power_pins():
+    return "power" in IP and IP["power"] is not None
+
+
+def _boolean_setting(value, where):
+    """Accept YAML booleans and the legacy integer 0/1 representation."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    _error(f"{where} must be true/false (or 1/0).")
+
+
+def _param_default(value, where):
+    if isinstance(value, bool):
+        _error(f"{where}: boolean is not a valid width.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        for param in IP.get("parameters", []):
+            if param.get("name") == value:
+                default = param.get("default")
+                if isinstance(default, int) and not isinstance(default, bool):
+                    return default
+                _error(f"{where}: parameter {value!r} must have an integer default to validate its width.")
+        _error(f"{where}: unknown width parameter {value!r}.")
+    _error(f"{where}: expected a positive integer or parameter name, got {value!r}.")
+
+
+def _sv_width(value):
+    return str(value)
+
+
+def _sv_range_msb(width, lsb):
+    if isinstance(width, int):
+        return str(lsb + width - 1)
+    return f"({width} + {lsb} - 1)"
+
+
+def _is_fifo_register(reg):
+    value = reg.get("fifo", False)
+    return value is True or (isinstance(value, str) and value.strip().lower() in ("yes", "true", "1"))
+
+
+def _port_width(name):
+    for port in IP.get("ports", []):
+        if port.get("name") == name:
+            return _param_default(port.get("width"), f"ports.{name}.width")
+    return -1
 
 # Configurations to be loaded from a configuration file
 BUS_AW          = 16
@@ -52,63 +172,46 @@ THRESHOLD_OFF   = 0x4 + FIFO_REG_OFF
 LEVEL_OFF       = 0x0 + FIFO_REG_OFF
 
 def print_license():
-   print(f"/*\n\tCopyright {IP['info']['date'].split('-')[2]} {IP['info']['owner']}\n")
-   print(f"\tAuthor: {IP['info']['author']} ({IP['info']['email']})\n")
+    """Emit a compact, accurate license header from optional IP metadata."""
+    info = IP.get("info", {})
+    year = "2024"
+    date = info.get("date")
+    if isinstance(date, str) and date:
+        parts = date.split("-")
+        year = parts[-1] if len(parts[-1]) == 4 else parts[0]
+    owner = info.get("owner", "the copyright holder")
+    author = info.get("author", "")
+    email = info.get("email", "")
+    license_value = str(info.get("license", "not specified")).strip()
+    normalized = license_value.upper().replace("_", "-")
 
-   if "MIT" in IP['info']['license'].upper():
-       print("\tPermission is hereby granted, free of charge, to any person obtaining")
-       print("\ta copy of this software and associated documentation files (the")
-       print("\t\"Software\"), to deal in the Software without restriction, including")
-       print("\twithout limitation the rights to use, copy, modify, merge, publish,")
-       print("\tdistribute, sublicense, and/or sell copies of the Software, and to")
-       print("\tpermit persons to whom the Software is furnished to do so, subject to")
-       print("\tthe following conditions:\n")
-       print("\tThe above copyright notice and this permission notice shall be")
-       print("\tincluded in all copies or substantial portions of the Software.\n")
-       print("\tTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,")
-       print("\tEXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF")
-       print("\tMERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND")
-       print("\tNONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE")
-       print("\tLIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION")
-       print("\tOF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION")
-       print("\tWITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.")
-   
-   elif "APACHE 2.0" in IP['info']['license'].upper():
-       print("\tLicensed under the Apache License, Version 2.0 (the \"License\");")
-       print("\tyou may not use this file except in compliance with the License.")
-       print("\tYou may obtain a copy of the License at\n")
-       print("\t    www.apache.org/licenses/LICENSE-2.0\n")
-       print("\tUnless required by applicable law or agreed to in writing, software")
-       print("\tdistributed under the License is distributed on an \"AS IS\" BASIS,")
-       print("\tWITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.")
-       print("\tSee the License for the specific language governing permissions and")
-       print("\tlimitations under the License.")
-   
-   elif "BSD" in IP['info']['license'].upper():
-       print("\tRedistribution and use in source and binary forms, with or without modification,")
-       print("\tare permitted provided that the following conditions are met:\n")
-       print("\t1. Redistributions of source code must retain the above copyright notice,")
-       print("\tthis list of conditions and the following disclaimer.\n")
-       print(f"\tTHIS SOFTWARE IS PROVIDED BY {self.author} \“AS IS\” AND ANY EXPRESS OR ")
-       print("\tIMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF ")
-       print("\tMERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT ")
-       print(f"\tSHALL {self.author} BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, ")
-       print("\tSPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, ")
-       print("\tPROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; ")
-       print("\tOR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER ")
-       print("\tIN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING ")
-       print("\tIN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF ")
-       print("\tSUCH DAMAGE.")
-   
-   elif "GPL" in IP['info']['license'].upper():
-       print("\tThis program is free software; you can redistribute it and/or")
-       print("\tmodify it under the terms of the GNU General Public License")
-       print("\tversion 2 as published by the Free Software Foundation.\n")
-       print("\tThis program is distributed in the hope that it will be useful,")
-       print("\tbut WITHOUT ANY WARRANTY; without even the implied warranty of")
-       print("\tMERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the")
-       print("\tGNU General Public License for more details.")
-   print("\n*/\n")
+    spdx = None
+    if "APACHE" in normalized and "2" in normalized:
+        spdx = "Apache-2.0"
+    elif normalized == "MIT" or normalized.startswith("MIT "):
+        spdx = "MIT"
+    elif "BSD-3" in normalized or "BSD 3" in normalized:
+        spdx = "BSD-3-Clause"
+    elif "BSD-2" in normalized or "BSD 2" in normalized:
+        spdx = "BSD-2-Clause"
+    elif "GPL-3" in normalized or "GPL 3" in normalized:
+        spdx = "GPL-3.0-only"
+    elif "GPL-2" in normalized or "GPL 2" in normalized:
+        spdx = "GPL-2.0-only"
+
+    print("/*")
+    print(f" * Copyright {year} {owner}")
+    if author:
+        print(f" * Author: {author}" + (f" ({email})" if email else ""))
+    if spdx:
+        print(f" * SPDX-License-Identifier: {spdx}")
+        if spdx == "Apache-2.0":
+            print(" * See https://www.apache.org/licenses/LICENSE-2.0 for the license text.")
+        elif spdx == "MIT":
+            print(" * See https://opensource.org/license/mit for the license text.")
+    else:
+        print(f" * License: {license_value} (refer to the project's LICENSE file for exact terms).")
+    print(" */\n")
 
 def print_header(bus_type):
    """
@@ -122,517 +225,335 @@ def print_header(bus_type):
 
 
 def print_module_header(bus_type, is_dft=False):
-    """
-    Prints the header of the generated file for the specified bus type.
-
-    Parameters:
-        bus_type (str): The type of bus (e.g. APB, AHBL, WB).
-
-    Returns:
-        None
-    """
-    # Print module name
-    print(f"module {IP['info']['name']}_{bus_type}", end="")
-
-    if "parameters" in IP:
-        print(" #( \n\tparameter\t")
-        for index, p in enumerate(IP['parameters']):
-            print(f"\t\t{p['name']} = {p['default']}", end="")
-            if index != len(IP['parameters']) - 1:
-                print(",")
-        print("\n)", end="")
-    print(" (")
-    if "external_interface" in IP:
-        # Print {bus_type}_SLAVE_PORTS
-        print ("`ifdef USE_POWER_PINS") 
-        print ("\tinout VPWR,") 
-        print ("\tinout VGND,") 
-        print ("`endif") 
-        if is_dft:
-            print(f"\tinput\twire\tsc_testmode,")
-        print(f"\t`{bus_type}_SLAVE_PORTS,")
-
-        # Print details of each interface
-        for index, ifc in enumerate(IP['external_interface']):
-            if index != len(IP['external_interface']) - 1:
-                # Print interface details with comma
-                print(f"\t{ifc['direction']}\twire\t[{ifc['width']}-1:0]\t{ifc['name']},")
-            else:
-                # Print interface details without comma
-                print(f"\t{ifc['direction']}\twire\t[{ifc['width']}-1:0]\t{ifc['name']}")
+    """Emit the wrapper module declaration, including optional named power pins."""
+    name = IP["info"]["name"]
+    params = IP.get("parameters", [])
+    if params:
+        print(f"module {name}_{bus_type} #(")
+        for index, param in enumerate(params):
+            comma = "," if index != len(params) - 1 else ""
+            print(f"    parameter {param['name']} = {param['default']}{comma}")
+        print(") (")
     else:
-        # Print only {bus_type}_SLAVE_PORTS
-        print ("`ifdef USE_POWER_PINS") 
-        print ("\tinout VPWR,") 
-        print ("\tinout VGND,") 
-        print ("`endif") 
-        if is_dft:
-            print(f"\tinput\twire\tsc_testmode,")
-        print(f"\t`{bus_type}_SLAVE_PORTS")
+        print(f"module {name}_{bus_type} (")
 
-    # Print end of module header
+    power = _power_pins()
+    print("`ifdef USE_POWER_PINS")
+    print(f"    inout wire {power['supply']},")
+    print(f"    inout wire {power['ground']},")
+    print("`endif")
+    if is_dft:
+        print("    input wire sc_testmode,")
+    print(f"    `{bus_type}_SLAVE_PORTS", end="")
+
+    interfaces = IP.get("external_interface", [])
+    if interfaces:
+        print(",")
+        for index, interface in enumerate(interfaces):
+            width = interface["width"]
+            comma = "," if index != len(interfaces) - 1 else ""
+            print(f"    {interface['direction']} wire [{width}-1:0] {interface['name']}{comma}")
+    else:
+        print()
     print(");\n")
-  
+
 def print_wires(bus_type, is_dft=False):
-    """
-    Print the wire declarations for the given IP.
+    """Emit internal wires, clock/reset adaptation, and optional clock gating."""
+    bus_clocks = {"APB": ("PCLK", "PRESETn"), "AHBL": ("HCLK", "HRESETn"), "WB": ("clk_i", "(~rst_i)")}
+    if bus_type not in bus_clocks:
+        _error(f"Unsupported bus type {bus_type!r}.")
+    clk_net, rst_net = bus_clocks[bus_type]
 
-    This function prints the wire declarations for the clock, reset, and ports of the IP.
-    It also includes the `CTRL_SIGNALS` macro.
-
-    Args:
-        The bus type (string): APB, AHBL or WB
-
-    Returns:
-        None
-    """
-
-    if bus_type == "APB" :
-        clk_net = "PCLK"
-        rst_net = "PRESETn"
-    elif bus_type == "AHBL":
-        clk_net = "HCLK"
-        rst_net = "HRESETn"
-    elif bus_type == "WB":
-        clk_net = "clk_i"
-        rst_net = "(~rst_i)"
-
-    # print the clock gating cell
-    clkgatecell = f"""
-    reg [0:0] GCLK_REG;
-    wire clk_g;
-
-    wire clk_gated_en = {"" if not is_dft else "sc_testmode ? 1'b1 : "}GCLK_REG[0];
-    ef_util_gating_cell clk_gate_cell(
-        `ifdef USE_POWER_PINS 
-        .vpwr(VPWR),
-        .vgnd(VGND),
-        `endif // USE_POWER_PINS
-        .clk({clk_net}),
-        .clk_en(clk_gated_en),
-        .clk_o(clk_g)
-    );
-    """
-    print(clkgatecell)
-    # Print clock wire declaration
-    print(f"\twire\t\t{IP['clock']['name']} = clk_g;") #{clk_net};")
-
-    # Check if reset is active and set the 'mod' variable accordingly
-    if IP['reset']['level'] == 0:
-        mod = ""
+    if _clock_gated():
+        power = _power_pins()
+        enable = "GCLK_REG[0]" if not is_dft else "(sc_testmode ? 1'b1 : GCLK_REG[0])"
+        print("    reg [0:0] GCLK_REG;")
+        print("    wire clk_g;")
+        print(f"    wire clk_gated_en = {enable};")
+        print("    ef_util_gating_cell clk_gate_cell(")
+        print("`ifdef USE_POWER_PINS")
+        print(f"        .vpwr({power['supply']}),")
+        print(f"        .vgnd({power['ground']}),")
+        print("`endif")
+        print(f"        .clk({clk_net}),")
+        print("        .clk_en(clk_gated_en),")
+        print("        .clk_o(clk_g)")
+        print("    );")
+        print(f"    wire {IP['clock']['name']} = clk_g;\n")
     else:
-        mod = "~"
+        print(f"    wire {IP['clock']['name']} = {clk_net};\n")
 
-    # Print reset wire declaration
-    print(f"\twire\t\t{IP['reset']['name']} = {mod}{rst_net};\n")
+    reset_level = IP["reset"]["level"]
+    reset_expr = rst_net if reset_level == 0 else f"~{rst_net}"
+    print(f"    wire {IP['reset']['name']} = {reset_expr};\n")
+    print(f"    `{bus_type}_CTRL_SIGNALS\n")
+    for port in IP.get("ports", []):
+        print(f"    wire [{port['width']}-1:0] {port['name']};")
+    print()
 
-    # Print the needed APB control signals
-    print(f"\n\t`{bus_type}_CTRL_SIGNALS\n")
-
-    # Print wire declarations for the IP instance ports
-    for i in IP['ports']:
-        print(f"\twire [{i['width']}-1:0]\t{i['name']};")
-
-    print("")
-
-    #print("")
-  
 def print_instance_to_wrap(bus_type):
-    """
-    Print the instance to wrap by formatting the IP dictionary.
+    """Emit optional synchronizers and the wrapped IP instance."""
+    for interface in IP.get("external_interface", []):
+        if interface.get("sync", False):
+            print_synchronizer(bus_type, interface["name"], interface["port"], interface["width"], 2)
 
-    Args:
-        None
-
-    Returns:
-        None
-    """
-
-    # Generate synchronizers for input interfaces if needed
-    if "external_interface" in IP:
-        for index, ifc in enumerate(IP['external_interface']):
-            if "sync" in ifc:
-                if ifc["sync"] == True:
-                    if ifc["direction"] != "input":
-                        raise sys.exit("You cannot attach a synchronizer to non-input interface")
-                    print_synchronizer(bus_type, ifc['name'], ifc['port'], ifc['width'], 2)
-
-    if "parameters" in IP:
-        print(f"\t{IP['info']['name']} #(")
-        for index, p in enumerate(IP['parameters']):
-            print(f"\t\t.{p['name']}({p['name']})", end="")
-            if index != len(IP['parameters']) - 1:
-                print(",")
-        print("\n\t) instance_to_wrap (")
+    params = IP.get("parameters", [])
+    if params:
+        print(f"    {IP['info']['name']} #(")
+        for index, param in enumerate(params):
+            comma = "," if index != len(params) - 1 else ""
+            print(f"        .{param['name']}({param['name']}){comma}")
+        print("    ) instance_to_wrap (")
     else:
-        print(f"\t{IP['info']['name']} instance_to_wrap (")
+        print(f"    {IP['info']['name']} instance_to_wrap (")
 
-    print(f"\t\t.{IP['clock']['name']}({IP['clock']['name']}),")
-    print(f"\t\t.{IP['reset']['name']}({IP['reset']['name']}),")
-    for index, p in enumerate(IP['ports']):
-        if index != len(IP['ports']) - 1 or "external_interface" in IP:
-            print(f"\t\t.{p['name']}({p['name']}),")
-        else:
-            print(f"\t\t.{p['name']}({p['name']})")
-    
-    if "external_interface" in IP:
-        for index, ifc in enumerate(IP['external_interface']):
-            port = f"{ifc['name']}"
-            if "sync" in ifc:
-                if ifc['sync'] == True:
-                    port = f"_{ifc['port']}_w_"
-            
-            if index != len(IP['external_interface']) - 1:
-                print(f"\t\t.{ifc['port']}({port}),")
-            else:
-                print(f"\t\t.{ifc['port']}({port})")
-    print("\t);\n")
+    connections = [
+        (IP["clock"]["name"], IP["clock"]["name"]),
+        (IP["reset"]["name"], IP["reset"]["name"]),
+    ]
+    connections.extend((port["name"], port["name"]) for port in IP.get("ports", []))
+    for interface in IP.get("external_interface", []):
+        signal = f"_{interface['port']}_w_" if interface.get("sync", False) else interface["name"]
+        connections.append((interface["port"], signal))
+
+    # Power forwarding is opt-in to avoid adding unexpected pins to legacy IPs.
+    if _explicit_power_pins():
+        # Keep the final ordinary connection comma inside the same preprocessor
+        # branch as the power connections; otherwise the non-power build would
+        # contain a dangling comma when USE_POWER_PINS is undefined.
+        for port_name, signal_name in connections[:-1]:
+            print(f"        .{port_name}({signal_name}),")
+        last_port, last_signal = connections[-1]
+        power = _power_pins()
+        print("`ifdef USE_POWER_PINS")
+        print(f"        .{last_port}({last_signal}),")
+        print(f"        .{power['supply']}({power['supply']}),")
+        print(f"        .{power['ground']}({power['ground']})")
+        print("`else")
+        print(f"        .{last_port}({last_signal})")
+        print("`endif")
+    else:
+        for index, (port_name, signal_name) in enumerate(connections):
+            comma = "," if index != len(connections) - 1 else ""
+            print(f"        .{port_name}({signal_name}){comma}")
+    print("    );\n")
 
 def print_synchronizer(bus_type, name, port, width, stages):
-    if bus_type == "AHBL":
-        clk = "HCLK"
-        rst = "HRESETn"
-        pol = 0
-    elif bus_type == "APB":
-        clk = "PCLK"
-        rst = "PRESETn"
-        pol = 0
-    elif bus_type == "WB":
-        clk = "clk_i"
-        rst = "rst_i"
-        pol = 1
-    
-    clock_edge = "posedge" if pol == 1 else "negedge"
-
-    print(f"\treg [{width-1}:0]\t_{name}_reg_[{stages-1}:0];")
-    print(f"\twire\t\t_{port}_w_ = _{name}_reg_[{stages-1}];")
-    print(f"\talways@(posedge {clk} or {clock_edge} {rst})")
-    print(f"\t\tif({rst} == {pol}) begin")
-    for i in range(stages):
-        print(f"\t\t\t_{name}_reg_[{i}] <= 'b0;")
-    print(f"\t\tend")
-    print(f"\t\telse begin")
-    print(f"\t\t\t_{name}_reg_[0] <= {name};")
-    for i in range(stages-1):
-        print(f"\t\t\t_{name}_reg_[{i+1}] <= _{name}_reg_[{i}];")
-    print(f"\t\tend")
-
+    """Emit a resettable input synchronizer in the bus clock domain."""
+    clock_reset = {"AHBL": ("HCLK", "HRESETn", 0), "APB": ("PCLK", "PRESETn", 0), "WB": ("clk_i", "rst_i", 1)}
+    if bus_type not in clock_reset:
+        _error(f"Cannot generate synchronizer for bus type {bus_type!r}.")
+    clk, rst, reset_polarity = clock_reset[bus_type]
+    reset_edge = "posedge" if reset_polarity else "negedge"
+    print(f"    reg [{width}-1:0] _{name}_reg_ [{stages-1}:0];")
+    print(f"    wire [{width}-1:0] _{port}_w_ = _{name}_reg_[{stages-1}];")
+    print(f"    always @(posedge {clk} or {reset_edge} {rst}) begin")
+    print(f"        if ({rst} == 1'b{reset_polarity}) begin")
+    for index in range(stages):
+        print(f"            _{name}_reg_[{index}] <= {{{width}{{1'b0}}}};")
+    print("        end else begin")
+    print(f"            _{name}_reg_[0] <= {name};")
+    for index in range(stages - 1):
+        print(f"            _{name}_reg_[{index + 1}] <= _{name}_reg_[{index}];")
+    print("        end")
+    print("    end\n")
 
 def print_registers(bus_type):
-    """
-    Print the register declarations for the given IP.
+    """Emit register storage and read/write datapath connections."""
+    for reg in IP.get("registers", []):
+        name = reg["name"]
+        size = reg["size"]
+        mode = reg["mode"]
+        size_int = _param_default(size, f"registers.{name}.size")
+        size_expr = _sv_width(size)
+        fifo_reg = _is_fifo_register(reg)
+        fields = reg.get("fields", [])
+        byte_access = bool(reg.get("byte_access", False))
+        if fifo_reg:
+            if "r" in mode:
+                print(f"    wire [{size_expr}-1:0] {name}_WIRE;")
+            print()
+            continue
+        if byte_access and (size_int != 32 or bus_type != "APB"):
+            _error(f"registers.{name}.byte_access is supported only for 32-bit APB registers.")
 
-    Args:
-        None
+        if mode == "rw":
+            print(f"    reg [{size_expr}-1:0] {name}_REG;")
+            print(f"    wire [{size_expr}-1:0] {name}_WIRE;")
+            if fields:
+                for field in fields:
+                    width = field["bit_width"]
+                    msb = _sv_range_msb(width, field["bit_offset"])
+                    print(f"    assign {name}_WIRE[{msb}:{field['bit_offset']}] = {field['read_port']};")
+                    print(f"    assign {field['write_port']} = {name}_REG[{msb}:{field['bit_offset']}];")
+            else:
+                print(f"    assign {name}_WIRE = {reg['read_port']};")
+                print(f"    assign {reg['write_port']} = {name}_REG;")
+            init = reg.get("init", 0)
+            print(f"    `{bus_type}_REG({name}_REG, {init}, {size_expr})")
 
-    Returns:
-        None
-    """
+        elif mode == "w":
+            print(f"    reg [{size_expr}-1:0] {name}_REG;")
+            auto_clear_mask = ((1 << size_int) - 1) if reg.get("auto_clear", False) else 0
+            if reg.get("auto_clear", False) and fields:
+                _error(f"registers.{name}: use auto_clear on individual fields or on the whole register, not both.")
+            if fields:
+                for field in fields:
+                    width_int = _param_default(field["bit_width"], f"registers.{name}.fields.{field['name']}.bit_width")
+                    msb = _sv_range_msb(field["bit_width"], field["bit_offset"])
+                    print(f"    assign {field['write_port']} = {name}_REG[{msb}:{field['bit_offset']}];")
+                    if field.get("auto_clear", False):
+                        auto_clear_mask |= ((1 << width_int) - 1) << field["bit_offset"]
+            else:
+                print(f"    assign {reg['write_port']} = {name}_REG;")
+            init = reg.get("init", 0)
+            if auto_clear_mask:
+                preserve_mask = ((1 << size_int) - 1) & ~auto_clear_mask
+                mask_literal = f"{size_expr}'h{preserve_mask:x}"
+                print(f"    `{bus_type}_REG_AC({name}_REG, {init}, {size_expr}, {mask_literal})")
+            elif byte_access:
+                print(f"    `{bus_type}_REG_BYTE({name}_REG, {init}, {size_expr})")
+            else:
+                print(f"    `{bus_type}_REG({name}_REG, {init}, {size_expr})")
 
-    """
-    if "fifos" in IP:
-        print("\t// FIFO Registers")
-        for f in IP['fifos']:
-            # fifo_aw = int(math.log2(f["depth"]))
-            fifo_aw = f['address_width']
-            fifo_name = f"{f['name'].upper()}";
-            print(f"\t// {fifo_name} Registers")
-            print(f"\treg\t[{fifo_aw}-1:0]\t{fifo_name}_THRESHOLD_REG;")
-            print(f"\tassign\t\t{f['threshold_port']} = {fifo_name}_THRESHOLD_REG;")
-            print(f"\t`{bus_type}_REG({fifo_name}_THRESHOLD_REG, 0, {fifo_aw})")
-            print(f"\twire\t[{fifo_aw}-1:0]\t{fifo_name}_LEVEL_REG;")
-            print(f"\tassign\t\t{fifo_name}_LEVEL_REG = {f['level_port']};")
-            if f["flush_enable"] == True:
-                flush_reg_name = f"{fifo_name}_FLUSH_REG";
-                print(f"\treg\t\t{flush_reg_name};")
-                print(f"\t`{bus_type}_AUTO_CLR_REG({flush_reg_name}, 0, 1)")
-                print(f"\tassign\t\t{f['flush_port']} = {flush_reg_name};")
-            print("")
-    print("")
-    """
-    if "registers" not in IP:
-        return
-
-    print("\t// Register Definitions")
-    
-    for r in IP['registers']:
-        byte_access = 0
-        if "byte_access" in r:
-            if r['byte_access'] == 1:
-                byte_access = 1
-                if r['size'] != 32:
-                    exit_with_message("Byte addressing is available only for 32-bit registers!")
-                elif bus_type != "APB":
-                    exit_with_message("Byte addressing is available only for APB wrappers!")
-
-        if r['fifo'] is True:
-            if "r" in r['mode']:
-                print(f"\twire\t[{r['size']}-1:0]\t{r['name']}_WIRE;")
-        else:
-            if "auto_clear" in r:
-                if r['mode'] != 'w':
-                    exit_with_message(f"The auto_clear property cannot be True for a '{r['mode']}' filed") 
-            if r['mode'] == 'rw':
-                # 'rw' registers cannot have field
-                print(f"\treg\t[{r['size']}-1:0]\t{r['name']}_REG;")
-                print(f"\twire\t[{r['size']}-1:0]\t{r['name']}_WIRE;")
-                print(f"\tassign\t{r['name']}_WIRE = {r['read_port']};")
-                print(f"\tassign\t{r['write_port']} = {r['name']}_REG;")
-                print(f"\t`{bus_type}_REG({r['name']}_REG, 0, 8)")
-            elif r['mode'] == 'w':
-                if f"{r['size']}".isnumeric():
-                    rsz = r['size']-1
-                else:
-                    rsz = f"{r['size']}-1"
-                print(f"\treg [{rsz}:0]\t{r['name']}_REG;")
-                f_indx = 0
-                update_pattern = 0
-                if "fields" in r and "write_port" not in r:
-                    for f in r['fields']:
-                        if isinstance(f['bit_width'], int):
-                            to = f['bit_width'] + f['bit_offset'] - 1
-                        else:
-                            if f['bit_offset'] == 0:
-                                to = f"({f['bit_width']} - 1)"
-                            else:
-                                to = f"({f['bit_width']} + {f['bit_offset'] - 1})"
-                        print(f"\tassign\t{f['write_port']}\t=\t{r['name']}_REG[{to} : {f['bit_offset']}];")
-                        if "auto_clear" in f:
-                            #print(f["auto_clear"])
-                            if f["auto_clear"] == True:
-                                update_pattern = update_pattern | (1 << f_indx)
-                                #print(update_pattern)
-                        f_indx = f_indx + 1
-                    #print(f"{(~update_pattern & (1<<r['size'])-1):x}")
-                else:
-                    print(f"\tassign\t{r['write_port']} = {r['name']}_REG;")
-                if update_pattern !=0 :
-                    pat = f"{r['size']}'h{(~update_pattern & (1<<r['size'])-1):x}"
-                    print(f"\t`{bus_type}_REG_AC({r['name']}_REG, {r['init'] if 'init' in r else 0}, {r['size']}, {pat})")
-                else:
-                    if byte_access == 0:
-                        print(f"\t`{bus_type}_REG({r['name']}_REG, {r['init'] if 'init' in r else 0}, {r['size']})")
-                    else:
-                        print(f"\t`{bus_type}_REG_BYTE({r['name']}_REG, {r['init'] if 'init' in r else 0}, {r['size']})")
-
-            elif r['mode'] == 'r':
-                print(f"\twire [{r['size']}-1:0]\t{r['name']}_WIRE;")
-                if "fields" in r:
-                    for f in r['fields']:
-                        if isinstance(f['bit_width'], int):
-                            to = f['bit_width'] + f['bit_offset'] - 1
-                        else:
-                            if f['bit_offset'] == 0:
-                                to = f"({f['bit_width']} - 1)"
-                            else:
-                                to = f"({f['bit_width']} + {f['bit_offset'] - 1})"
-                        print(f"\tassign\t{r['name']}_WIRE[{to} : {f['bit_offset']}] = {f['read_port']};")
-                else:
-                    print(f"\tassign\t{r['name']}_WIRE = {r['read_port']};")
-        
+        elif mode == "r":
+            if not fifo_reg:
+                print(f"    wire [{size_expr}-1:0] {name}_WIRE;")
+            else:
+                print(f"    wire [{size_expr}-1:0] {name}_WIRE;")
+            if fields:
+                assigned = [False] * size_int
+                for field in fields:
+                    width_int = _param_default(field["bit_width"], f"registers.{name}.fields.{field['name']}.bit_width")
+                    msb = _sv_range_msb(field["bit_width"], field["bit_offset"])
+                    print(f"    assign {name}_WIRE[{msb}:{field['bit_offset']}] = {field['read_port']};")
+                    for bit in range(field["bit_offset"], field["bit_offset"] + width_int):
+                        assigned[bit] = True
+                bit = 0
+                while bit < size_int:
+                    if assigned[bit]:
+                        bit += 1
+                        continue
+                    low = bit
+                    while bit + 1 < size_int and not assigned[bit + 1]:
+                        bit += 1
+                    print(f"    assign {name}_WIRE[{bit}:{low}] = '0;")
+                    bit += 1
+            else:
+                print(f"    assign {name}_WIRE = {reg['read_port']};")
         print()
-      
+
 def get_port_width(port):
-   """
-   Get the width of a port.
-
-   Args:
-       port (str): The name of the port.
-
-   Returns:
-       int: The width of the port.
-   """
-   for p in IP['ports']:
-       if p['name'] == port:
-           return p['width']
-   return -1
-
+    """Return a declared port width, resolving integer parameter defaults."""
+    width = _port_width(port)
+    if width < 0:
+        return -1
+    return width
 
 def get_param_default(param):
-   for p in IP['parameters']:
-       if p['name'] == param:
-           return p['default']
-   return -1
-
+    """Return an integer parameter default, or -1 when not found."""
+    try:
+        return _param_default(param, f"parameter {param!r}")
+    except ConfigError:
+        return -1
 
 def print_ris_register(bus_type):
-    """
-    Prints the code for generating the RIS register for the specified bus type.
-
-    Parameters:
-        bus_type (str): The type of bus (e.g. APB, AHBL, WB).
-
-    Returns:
-        None
-    """
-    # declare wires for the flags if the flag name is different than the port it is connected to
+    """Emit sticky raw interrupt status logic."""
     print()
-    for f in IP['flags']:
-        if f['name'] != f['port']:
-            print(f"\twire [{get_port_width(f['port'])-1}:0] {f['name']} = {f['port']};")
-    print()
-
-    # Initialize the loop counter
-    print("\n\tinteger _i_;")
-
-    # Check if RIS_REG is accessible, else skip the loop
-    print(f"\t`{bus_type}_BLOCK(RIS_REG, 0) else begin")
-
-    # Iterate over each flag in the IP dictionary
-    pos = 0
-    for f in IP['flags']:
-        # Iterate from 0 to the port width of the flag
-        print(f"\t\tfor(_i_ = {pos}; _i_ < {get_port_width(f['port'])+pos}; _i_ = _i_ + 1) begin")
-
-        # Update RIS_REG based on the condition
-        print(f"\t\t\tif(IC_REG[_i_]) RIS_REG[_i_] <= 1'b0; else if({f['name']}[_i_ - {pos}] == 1'b1) RIS_REG[_i_] <= 1'b1;")
-
-        # End the inner loop
-        print("\t\tend")
-
-        pos += get_port_width(f['port'])
-
-    # End the outer loop
-    print("\tend")
-
-    # Add a newline for readability
-    print()
-
+    for flag in IP["flags"]:
+        width = _port_width(flag["port"])
+        if flag["name"] != flag["port"]:
+            print(f"    wire [{width-1}:0] {flag['name']} = {flag['port']};")
+    print("    integer _i_;")
+    print(f"    `{bus_type}_BLOCK(RIS_REG, 0) else begin")
+    position = 0
+    for flag in IP["flags"]:
+        width = _port_width(flag["port"])
+        print(f"        for (_i_ = {position}; _i_ < {position + width}; _i_ = _i_ + 1) begin")
+        print(f"            if (IC_REG[_i_]) RIS_REG[_i_] <= 1'b0;")
+        print(f"            else if ({flag['name']}[_i_ - {position}]) RIS_REG[_i_] <= 1'b1;")
+        print("        end")
+        position += width
+    print("    end\n")
 
 def print_IRQ_registers(bus_type):
-    """
-    Print the register declarations for the given IP.
-
-    Args:
-        None
-
-    Returns:
-        None
-    """
-    flag_size = 0
-    for f in IP['flags']:
-        if get_port_width(f['port']) == -1:
-            raise Exception(f"Port {f['port']} not found in the IP definition")
-        else:
-            flag_size += get_port_width(f['port'])
-    print(f"\treg [{flag_size-1}:0] IM_REG;")
-    print(f"\treg [{flag_size-1}:0] IC_REG;")
-    print(f"\treg [{flag_size-1}:0] RIS_REG;\n")
-    print(f"\t`{bus_type}_MIS_REG({flag_size})")
-    print(f"\t`{bus_type}_REG(IM_REG, 0, {flag_size})")
-    print(f"\t`{bus_type}_IC_REG({flag_size})")
+    """Emit interrupt registers and their sticky raw-status logic."""
+    flag_size = sum(_port_width(flag["port"]) for flag in IP["flags"])
+    print(f"    reg [{flag_size-1}:0] IM_REG;")
+    print(f"    reg [{flag_size-1}:0] IC_REG;")
+    print(f"    reg [{flag_size-1}:0] RIS_REG;\n")
+    print(f"    `{bus_type}_MIS_REG({flag_size})")
+    print(f"    `{bus_type}_REG(IM_REG, 0, {flag_size})")
+    print(f"    `{bus_type}_IC_REG({flag_size})")
     print_ris_register(bus_type)
-    print(f"\tassign IRQ = |MIS_REG;")
-    print()
+    print("    assign IRQ = |MIS_REG;\n")
 
 def print_GCLK_register(bus_type):
-    print(f"\tlocalparam\tGCLK_REG_OFFSET = `{bus_type}_AW'h{hex(CLK_GATE_OFF)[2:].zfill(4).upper()};")
-    print(f"\t`{bus_type}_REG(GCLK_REG, 0, 1)")
-    print()
+    """Emit the GCLK register only when clock gating is enabled."""
+    if not _clock_gated():
+        return
+    print(f"    localparam GCLK_REG_OFFSET = `{bus_type}_AW'h{CLK_GATE_OFF:04X};")
+    print(f"    `{bus_type}_REG(GCLK_REG, 0, 1)\n")
 
 def print_registers_offsets(bus_type):
-    """
-    Print the register offsets for the given IP.
+    """Emit address constants for user registers and optional IRQ registers."""
+    for reg in IP.get("registers", []):
+        print(f"    localparam {reg['name']}_REG_OFFSET = `{bus_type}_AW'h{reg['offset']:04X};")
+    if IP.get("flags"):
+        for name, offset in (("IM", IM_OFF), ("MIS", MIS_OFF), ("RIS", RIS_OFF), ("IC", IC_OFF)):
+            print(f"    localparam {name}_REG_OFFSET = `{bus_type}_AW'h{offset:04X};")
+    print()
 
-
-    Args:
-        None
-
-
-    Returns:
-        None
-    """
-
-    # user defined registers
-    if "registers" in IP:
-        for r in IP['registers']:
-            print(f"\tlocalparam\t{r['name']}_REG_OFFSET = `{bus_type}_AW'h{hex(r['offset'])[2:].zfill(4).upper()};")
-
-    # Interrupt registers
-    if "flags" in IP:
-        print(f"\tlocalparam\tIM_REG_OFFSET = `{bus_type}_AW'h{hex(IM_OFF)[2:].zfill(4).upper()};")
-        print(f"\tlocalparam\tMIS_REG_OFFSET = `{bus_type}_AW'h{hex(MIS_OFF)[2:].zfill(4).upper()};")
-        print(f"\tlocalparam\tRIS_REG_OFFSET = `{bus_type}_AW'h{hex(RIS_OFF)[2:].zfill(4).upper()};")
-        print(f"\tlocalparam\tIC_REG_OFFSET = `{bus_type}_AW'h{hex(IC_OFF)[2:].zfill(4).upper()};")
-
-    """
-    # Fifo Registers
-    if "fifos" in IP:
-        f_indx = 0
-        for f in IP['fifos']:
-            print(f"\tlocalparam\t{f['name'].upper()}_FLUSH_REG_OFFSET = `{bus_type}_AW'd{FLUSH_OFF + 0x10 * f_indx};")
-            print(f"\tlocalparam\t{f['name'].upper()}_THRESHOLD_REG_OFFSET = `{bus_type}_AW'd{THRESHOLD_OFF + 0x10 * f_indx};")
-            print(f"\tlocalparam\t{f['name'].upper()}_LEVEL_REG_OFFSET = `{bus_type}_AW'd{LEVEL_OFF + 0x10 * f_indx};")
-            f_indx = f_indx + 1
-               
-    print("")
-    """
 def print_rdata(bus_type):
-    IRQ_REGS = ["IM", "MIS", "RIS"]
-    prefix = "last_H"
-    if bus_type == "APB":
-        prefix = "P"
-        print(f"\tassign\t{prefix}RDATA = ")
-    else:
-        print(f"\tassign\tHRDATA = ")
-    
-    for index,r in enumerate(IP['registers']):
-        if  r['fifo'] is True or "r" in r['mode']:
-            if "r" in r['mode']:
-                print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == {r['name']}_REG_OFFSET)\t? {r['name']}_WIRE :")
-        else:
-            print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == {r['name']}_REG_OFFSET)\t? {r['name']}_REG :")
-    
-    if "flags" in IP:
-        for r in IRQ_REGS:
-            print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == {r}_REG_OFFSET)\t? {r}_REG :")
-    print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == GCLK_REG_OFFSET)\t? GCLK_REG :")
-    """
-    if "fifos" in IP:
-        for f in IP["fifos"]:
-            print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == {f['name'].upper()}_LEVEL_REG_OFFSET)\t? {f['name'].upper()}_LEVEL_REG :")
-            print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == {f['name'].upper()}_THRESHOLD_REG_OFFSET)\t? {f['name'].upper()}_THRESHOLD_REG :")
-            print(f"\t\t\t({prefix}ADDR[`{bus_type}_AW-1:0] == {f['name'].upper()}_FLUSH_REG_OFFSET)\t? {f['name'].upper()}_FLUSH_REG :")
+    """Emit APB/AHBL read mux and ready response."""
+    addr = "PADDR" if bus_type == "APB" else "last_HADDR"
+    data = "PRDATA" if bus_type == "APB" else "HRDATA"
+    entries = []
+    for reg in IP.get("registers", []):
+        if _is_fifo_register(reg) and "r" not in reg["mode"]:
+            continue
+        source = f"{reg['name']}_WIRE" if "r" in reg["mode"] else f"{reg['name']}_REG"
+        entries.append((f"{addr}[`{bus_type}_AW-1:0] == {reg['name']}_REG_OFFSET", source))
+    if IP.get("flags"):
+        for name in ("IM", "MIS", "RIS"):
+            entries.append((f"{addr}[`{bus_type}_AW-1:0] == {name}_REG_OFFSET", f"{name}_REG"))
+    if _clock_gated():
+        entries.append((f"{addr}[`{bus_type}_AW-1:0] == GCLK_REG_OFFSET", "GCLK_REG"))
 
-    """
-    
-    print("\t\t\t32'hDEADBEEF;")
-    
-    if bus_type == "APB":
-        print(f"\n\tassign\t{prefix}READY = 1'b1;\n")
-    else:
-        print(f"\n\tassign\tHREADYOUT = 1'b1;\n")
+    print(f"    assign {data} =")
+    for condition, source in entries:
+        print(f"        ({condition}) ? {source} :")
+    print("        32'hDEADBEEF;")
+    ready = "PREADY" if bus_type == "APB" else "HREADYOUT"
+    print(f"    assign {ready} = 1'b1;\n")
 
 def print_wb_dat_o(bus_type):
-    IRQ_REGS = ["IM", "MIS", "RIS", "IC"]
+    """Emit Wishbone read mux and acknowledge generation."""
+    entries = []
+    for reg in IP.get("registers", []):
+        if _is_fifo_register(reg) and "r" not in reg["mode"]:
+            continue
+        source = f"{reg['name']}_WIRE" if "r" in reg["mode"] else f"{reg['name']}_REG"
+        entries.append((f"adr_i[`{bus_type}_AW-1:0] == {reg['name']}_REG_OFFSET", source))
+    if IP.get("flags"):
+        # IC is write-only (write-one-to-clear), so it is intentionally absent
+        # from the read-data mux, matching the APB/AHBL implementation.
+        for name in ("IM", "MIS", "RIS"):
+            entries.append((f"adr_i[`{bus_type}_AW-1:0] == {name}_REG_OFFSET", f"{name}_REG"))
+    if _clock_gated():
+        entries.append((f"adr_i[`{bus_type}_AW-1:0] == GCLK_REG_OFFSET", "GCLK_REG"))
 
-    print(f"\tassign\tdat_o = ")
-
-    for index,r in enumerate(IP['registers']):
-        if "r" in r['mode'] or r['fifo'] is True:
-            if "r" in r['mode']:
-                print(f"\t\t\t(adr_i[`{bus_type}_AW-1:0] == {r['name']}_REG_OFFSET)\t? {r['name']}_WIRE :")
-        else:
-            print(f"\t\t\t(adr_i[`{bus_type}_AW-1:0] == {r['name']}_REG_OFFSET)\t? {r['name']}_REG :")
-
-    if "flags" in IP:
-        for r in IRQ_REGS:
-            print(f"\t\t\t(adr_i[`{bus_type}_AW-1:0] == {r}_REG_OFFSET)\t? {r}_REG :")
-    """
-    if "fifos" in IP:
-        for f in IP["fifos"]:
-            print(f"\t\t\t(adr_i[`{bus_type}_AW-1:0] == {f['name'].upper()}_LEVEL_REG_OFFSET)\t? {f['name'].upper()}_LEVEL_REG :")
-            print(f"\t\t\t(adr_i[`{bus_type}_AW-1:0] == {f['name'].upper()}_THRESHOLD_REG_OFFSET)\t? {f['name'].upper()}_THRESHOLD_REG :")
-            print(f"\t\t\t(adr_i[`{bus_type}_AW-1:0] == {f['name'].upper()}_FLUSH_REG_OFFSET)\t? {f['name'].upper()}_FLUSH_REG :")
-    """
-
-    print("\t\t\t32'hDEADBEEF;")
-
-    print("\n\talways @ (posedge clk_i or posedge rst_i)")
-    print("\t\tif(rst_i)\n\t\t\tack_o <= 1'b0;")
-    print("\t\telse if(wb_valid & ~ack_o)")
-    print("\t\t\tack_o <= 1'b1;")
-    print("\t\telse\n\t\t\tack_o <= 1'b0;")
+    print("    assign dat_o =")
+    for condition, source in entries:
+        print(f"        ({condition}) ? {source} :")
+    print("        32'hDEADBEEF;")
+    print("\n    always @(posedge clk_i or posedge rst_i)")
+    print("        if (rst_i)")
+    print("            ack_o <= 1'b0;")
+    print("        else if (wb_valid & ~ack_o)")
+    print("            ack_o <= 1'b1;")
+    print("        else")
+    print("            ack_o <= 1'b0;\n")
 
 def print_fifos(bus_type):
     if "fifos" in IP:
@@ -667,42 +588,44 @@ def print_bus_wrapper(bus_type, is_dft=False):
     print_wires(bus_type, is_dft)
     print_registers(bus_type)
     print_GCLK_register(bus_type)
-    if "flags" in IP:
+    if IP.get("flags"):
         print_IRQ_registers(bus_type)
+    else:
+        print("    assign IRQ = 1'b0;\n")
     print_instance_to_wrap(bus_type)
     if bus_type == "WB":
         print_wb_dat_o(bus_type)
     else:
         print_rdata(bus_type)
-
     print_fifos(bus_type)
     print("endmodule")
 
-
 def print_tb_duv(bus_type):
-   print(f"\n\t{IP['info']['name']}_{bus_type} DUV (")
-   print(f"\t\t`TB_{bus_type}_SLAVE_CONN", end="")
-   if IP["external_interface"]:
-       print(",")
-       for index, ifc in enumerate(IP['external_interface']):
-           if index != len(IP['external_interface']) - 1:
-               print(f"\t\t.{ifc['name']}({ifc['name']}),")
-           else:
-               print(f"\t\t.{ifc['name']}({ifc['name']})")
-
-
-   print("\t);")
-
+    print(f"\n    {IP['info']['name']}_{bus_type} DUV (")
+    print(f"        `TB_{bus_type}_SLAVE_CONN", end="")
+    interfaces = IP.get("external_interface", [])
+    if interfaces:
+        print(",")
+        for index, interface in enumerate(interfaces):
+            comma = "," if index != len(interfaces) - 1 else ""
+            print(f"        .{interface['name']}({interface['name']}){comma}")
+    else:
+        print()
+    print("    );")
 
 def print_tb_reg_offsets(bus_type):
-   print(f"\tlocalparam [`{bus_type}_AW-1:0]")
-   for i, r in enumerate(IP['registers']):
-       print(f"\t\t\t{r['name'].upper()}_REG_OFFSET =\t`{bus_type}_AW'h"+"{0:04x}".format(r['offset'])+",")
-   print(f"\t\t\tIM_REG_OFFSET =\t\t`{bus_type}_AW'h" +"{0:04x}".format(IM_OFF)+",")
-   print(f"\t\t\tIC_REG_OFFSET =\t\t`{bus_type}_AW'h" +"{0:04x}".format(IC_OFF)+",")
-   print(f"\t\t\tRIS_REG_OFFSET =\t`{bus_type}_AW'h"  +"{0:04x}".format(RIS_OFF)+",")
-   print(f"\t\t\tMIS_REG_OFFSET =\t`{bus_type}_AW'h"  +"{0:04x}".format(MIS_OFF)+";\n")
-
+    entries = [(f"{reg['name'].upper()}_REG_OFFSET", reg["offset"]) for reg in IP.get("registers", [])]
+    if IP.get("flags"):
+        entries.extend((("IM_REG_OFFSET", IM_OFF), ("IC_REG_OFFSET", IC_OFF), ("RIS_REG_OFFSET", RIS_OFF), ("MIS_REG_OFFSET", MIS_OFF)))
+    if _clock_gated():
+        entries.append(("GCLK_REG_OFFSET", CLK_GATE_OFF))
+    if not entries:
+        return
+    print(f"    localparam [`{bus_type}_AW-1:0]")
+    for index, (name, offset) in enumerate(entries):
+        comma = "," if index != len(entries) - 1 else ";"
+        print(f"        {name} = `{bus_type}_AW'h{offset:04X}{comma}")
+    print()
 
 def print_tb(bus_type):
     print_license()
@@ -728,9 +651,9 @@ def print_tb(bus_type):
     print(f"\t`TB_{bus_type}_SIG\n")
 
 
-    if IP["external_interface"]:
+    if IP.get("external_interface", []):
         # Print details of each interface
-        for index, ifc in enumerate(IP['external_interface']):
+        for index, ifc in enumerate(IP.get('external_interface', [])):
             if(ifc['direction'] == "input"):
                 print("\treg\t", end='')
             else:
@@ -785,158 +708,65 @@ def print_tb(bus_type):
 
 
 def print_reg_def():
-    ip_name = IP['info']['name'].upper()
+    """Generate a C register header with correctly ordered reserved words."""
+    ip_name = IP["info"]["name"].upper()
     print_license()
-    print(f"#ifndef {ip_name}REGS_H")
-    print(f"#define {ip_name}REGS_H\n")
-    print(''' 
-/******************************************************************************
-* Includes
-******************************************************************************/
-#include <stdint.h>
-
-/******************************************************************************
-* Macros and Constants
-******************************************************************************/
-''')
-
+    print(f"#ifndef {ip_name}_REGS_H")
+    print(f"#define {ip_name}_REGS_H\n")
+    print("#include <stdint.h>\n")
     print("#ifndef IO_TYPES")
     print("#define IO_TYPES")
-    print("#define   __R     volatile const uint32_t")
-    print("#define   __W     volatile       uint32_t")
-    print("#define   __RW    volatile       uint32_t")
+    print("#define __R  volatile const uint32_t")
+    print("#define __W  volatile       uint32_t")
+    print("#define __RW volatile       uint32_t")
     print("#endif\n")
 
-    for r in IP["registers"]:
-        if "fields" in r:
-            for f in r["fields"]:
-                if not isinstance(f['bit_width'], int):
-                    width = get_param_default(f['bit_width'])
-                else:
-                    width = f['bit_width']
-                print(f"#define {ip_name}_{r['name'].upper()}_REG_{f['name'].upper()}_BIT\t((uint32_t){f['bit_offset']})")
+    for reg in IP.get("registers", []):
+        fields = reg.get("fields") or [{"name": reg["name"], "bit_offset": 0, "bit_width": reg["size"]}]
+        for field in fields:
+            width = _param_default(field["bit_width"], f"registers.{reg['name']}.fields.{field['name']}.bit_width")
+            shift = field["bit_offset"]
+            mask = ((1 << width) - 1) << shift
+            prefix = f"{ip_name}_{reg['name'].upper()}_REG_{field['name'].upper()}"
+            print(f"#define {prefix}_BIT ((uint32_t){shift})")
+            print(f"#define {prefix}_MASK ((uint32_t)0x{mask:X})")
+        width = _param_default(reg["size"], f"registers.{reg['name']}.size")
+        print(f"#define {ip_name}_{reg['name'].upper()}_REG_MAX_VALUE ((uint32_t)0x{((1 << width) - 1):X})\n")
 
-                mask = hex((2**width - 1) << f['bit_offset'])
-                print(f"#define {ip_name}_{r['name'].upper()}_REG_{f['name'].upper()}_MASK\t((uint32_t){mask})")
-        else:
-            # If there are no fields in the register, then the register should have a single feild
-            # The field should have the name of the register
-            # The field should have a mask corresponding to the size of the register
-            # The bit offset should be 0
-            if not isinstance(r['size'], int):
-                size = get_param_default(r['size'])
-            else:
-                size = r['size']
-            
-            field_name = r['name']  
-            mask = hex((2**size - 1))
-            
-            print(f"#define {ip_name}_{r['name'].upper()}_REG_{field_name.upper()}_BIT\t((uint32_t)0)")
-            print(f"#define {ip_name}_{r['name'].upper()}_REG_{field_name.upper()}_MASK\t((uint32_t){mask})")
-            
-                
-        if "size" in r:
-            if not isinstance(r['size'], int):
-                size = get_param_default(r['size'])
-            else:
-                size= r['size']
-                
-            max_register_value = (2** size) -1
-            print(f"#define {ip_name}_{r['name'].upper()}_REG_MAX_VALUE\t((uint32_t)0x{max_register_value:X})\n")
+    flag_bit = 0
+    for flag in IP.get("flags", []):
+        width = _port_width(flag["port"])
+        mask = ((1 << width) - 1) << flag_bit
+        print(f"#define {ip_name}_{flag['name'].upper()}_FLAG ((uint32_t)0x{mask:X})")
+        flag_bit += width
+    if IP.get("flags"):
+        print()
 
-            
-    print()   
-    
-    # Add Int Registers fields
-    if "flags" in IP:
-        c = 0;
-        #fcnt = len(self.ip.data["flags"])
-        for flag in IP["flags"]:
-            w = get_port_width(flag["port"])
-            if isinstance(w, int):
-                width = w
-            else:
-                width = get_param_default(w)
-            pattern = (2**width - 1) << c
-            print(f"#define {ip_name}_{flag['name'].upper()}_FLAG\t((uint32_t){hex(pattern)})")
+    # Build a unified memory map, then fill every gap with reserved words.
+    memory_map = [(reg["offset"], reg["name"], reg["mode"]) for reg in IP.get("registers", [])]
+    if IP.get("flags"):
+        memory_map.extend(((IM_OFF, "IM", "rw"), (MIS_OFF, "MIS", "r"), (RIS_OFF, "RIS", "r"), (IC_OFF, "IC", "w")))
+    if _clock_gated():
+        memory_map.append((CLK_GATE_OFF, "GCLK", "w"))
+    memory_map.sort(key=lambda item: item[0])
 
-            c = c + width
+    print(f"typedef struct _{ip_name}_TYPE_ {{")
+    cursor = 0
+    reserved_index = 0
+    if not memory_map:
+        print("    __R reserved_0[1];")
+    for offset, name, mode in memory_map:
+        gap_words = (offset - cursor) // 4
+        if gap_words > 0:
+            print(f"    __R reserved_{reserved_index}[{gap_words}];")
+            reserved_index += 1
+        c_type = {"r": "__R", "w": "__W", "rw": "__RW"}[mode]
+        print(f"    {c_type} {name};")
+        cursor = offset + 4
+    print(f"}} {ip_name}_TYPE;")
+    print(f"typedef {ip_name}_TYPE *{ip_name}_TYPE_PTR;\n")
+    print(f"#endif /* {ip_name}_REGS_H */")
 
-    print()
-    
-    print('''
-          
-/******************************************************************************
-* Typedefs and Enums
-******************************************************************************/
-          ''')
-
-    print(f"typedef struct _{ip_name}_TYPE_ "+"{")
-    off = 0
-    g = 0
-    for index, r in enumerate(IP["registers"]):
-        #print(f"{off} - {r['offset']}")
-        if r['offset'] != off:
-            gap_size = int((r['offset'] - off)/4)
-            off = r['offset'] 
-            print(f"\t__R \treserved_{g}[{gap_size}];")
-            g = g + 1
-        reg_type = "__RW"
-        if r["mode"] == "r":
-            reg_type = "__R "
-        elif r["mode"] == "w":
-            reg_type = "__W "
-        print(f"\t{reg_type}\t{r['name']};")
-        off = off + 4
-
-    #print(f"{off} - {INT_REG_OFF}")
-    if "flags" in IP:
-        reserved_size = int((INT_REG_OFF - off)/4)
-        print(f"\t__R \treserved_{g}[{(reserved_size)}];")
-        print("\t__RW\tIM;")
-        print("\t__R \tMIS;")
-        print("\t__R \tRIS;")
-        print("\t__W \tIC;")
-
-    if IP['clock']['gated']=='yes':
-        if "flags" not in IP:
-            reserved_size = int((CLK_GATE_OFF - off)/4)
-            print(f"\t__R \treserved_{g}[{(reserved_size)}];")
-    
-        print("\t__W \tGCLK;")
-        
-    print("}", end="")
-    print(f" {ip_name}_TYPE;")
-    
-    print(f"\ntypedef struct _{ip_name}_TYPE_ *{ip_name}_TYPE_PTR;     // Pointer to the register structure")
-    print('''
-  
-/******************************************************************************
-* Function Prototypes
-******************************************************************************/
-
-
-
-/******************************************************************************
-* External Variables
-******************************************************************************/
-
-
-
-
-#endif
-
-/******************************************************************************
-* End of File
-******************************************************************************/
-          
-          ''')
-
-
-
-"""
-   Print bitfield JSON for all registers
-"""
 def print_bf():
    for r in IP["registers"]:
        print(f"\n{r['name']}.json")
@@ -992,447 +822,538 @@ def print_reg_bf(r):
 
 
 def print_md_tables():
-   # Description
-   # The Wrapped IP
-   # Implementation Example
-   # Programing Interface
-   #   Registers
-   #   Interrupt Flags 
-   #   Interface
-   #       Module Parameters
-   #       Ports
-   #   APIs
-   # F/W Usage Guidelines
-   # Installation
-   # Simulation
-
-    print(f"# {IP['info']['name']}\n")
-    print(f"{IP['info']['description']}")
-    print("## The wrapped IP\n")    
-    if (IP['info']['bus'][0]=='generic'):
-        print("\n APB, AHBL, and Wishbone wrappers are provided. All wrappers provide the same programmer's interface as outlined in the following sections.")
-        print("\n### Wrapped IP System Integration\n")
-        print("Based on your use case, use one of the provided wrappers or create a wrapper for your system bus type. For an example of how to integrate the wishbone wrapper:")
-        print("```verilog")
-        print(f"{IP['info']['name']}_WB INST (")
-        print("\t.clk_i(clk_i),")
-        print("\t.rst_i(rst_i),")
-        print("\t.adr_i(adr_i),")
-        print("\t.dat_i(dat_i),")
-        print("\t.dat_o(dat_o),")
-        print("\t.sel_i(sel_i),")
-        print("\t.cyc_i(cyc_i),")
-        print("\t.stb_i(stb_i),")
-        print("\t.ack_o(ack_o),")
-        print("\t.we_i(we_i), ")
-        print("\t.IRQ(irq),")
-        if "external_interface" in IP:
-            for index, ei in enumerate(IP["external_interface"]):
-                if index != len(IP['external_interface']) - 1:
-                    print(f"\t.{ei['name']}({ei['name']}),")
-                else:
-                    print(f"\t.{ei['name']}({ei['name']})")
-        print(");")
-        print("```")
-        #The port `ext_in` must be connected to an input I/O pad.
-    elif (IP['info']['bus'][0]=='APB'):
-        print("\n The IP comes with an APB Wrapper")
-        print("\n#### Wrapped IP System Integration\n")
-        print("```verilog")
-        print(f"{IP['info']['name']}_APB INST (")
-        print("\t`TB_APB_SLAVE_CONN,")
-        if "external_interface" in IP:
-            for ei in IP["external_interface"]:
-                print(f"\t.{ei['name']}({ei['name']})")
-        print(");")
-        print("```")
-        print("> **_NOTE:_** `TB_APB_SLAVE_CONN is a convenient macro provided by [BusWrap](https://github.com/efabless/BusWrap/tree/main).")
-    elif (IP['info']['bus'][0]=='AHBL'):
-        print("\n The IP comes with an AHBL Wrapper")
-        print("\n#### Wrapped IP System Integration\n")
-        print("```verilog")
-        print(f"{IP['info']['name']}_APB INST (")
-        print("\t`TB_AHBL_SLAVE_CONN,")
-        if "external_interface" in IP:
-            for ei in IP["external_interface"]:
-                print(f"\t.{ei['name']}({ei['name']})")
-        print(");")
-        print("```")
-        print("> **_NOTE:_** `TB_APB_SLAVE_CONN is a convenient macro provided by [BusWrap](https://github.com/efabless/BusWrap/tree/main).")
-
-    print("### Wrappers with DFT support")
-    print("Wrappers in the directory ``/hdl/rtl/bus_wrappers/DFT`` have an extra input port ``sc_testmode`` to disable the clock gate whenever the scan chain testmode is enabled.")
-
-    if "external_interface" in IP:
-        print("### External IO interfaces")
-        print("|IO name|Direction|Width|Description|")
-        print("|---|---|---|---|")
-        for port in IP["external_interface"]:
-            print(f"|{port['name']}|{port['direction']}|{port['width']}|{port['description']}|")      
-
-    print("### Interrupt Request Line (irq)")
-    print ("This IP generates interrupts on specific events, which are described in the [Interrupt Flags](#interrupt-flags) section bellow. The IRQ port should be connected to the system interrupt controller.")
-
-    print("\n## Implementation example  \n")
-    print(f"The following table is the result for implementing the {IP['info']['name']} IP with different wrappers using Sky130 HD library and [OpenLane2](https://github.com/efabless/openlane2) flow.")
-    print("|Module | Number of cells | Max. freq |")
-    print("|---|---|---|")
-    if (IP['info']['bus'][0]=='generic'):
-        print(f"|{IP['info']['name']}|{IP['info']['cell_count'][0]['IP']}| {IP['info']['clock_freq_mhz'][0]['IP']} |")
-        print(f"|{IP['info']['name']}_APB|{IP['info']['cell_count'][1]['APB']}|{IP['info']['clock_freq_mhz'][1]['APB']}|")
-        print(f"|{IP['info']['name']}_AHBL|{IP['info']['cell_count'][2]['AHBL']}|{IP['info']['clock_freq_mhz'][2]['AHBL']}|")
-        print(f"|{IP['info']['name']}_WB|{IP['info']['cell_count'][3]['WB']}|{IP['info']['clock_freq_mhz'][3]['WB']}|")
-    elif (IP['info']['bus'][0]=='APB'):
-        print(f"|{IP['info']['name']}|{IP['info']['cell_count'][0]['IP']}| {IP['info']['clock_freq_mhz'][0]['IP']} |")
-        print(f"|{IP['info']['name']}_APB|{IP['info']['cell_count'][1]['APB']}|{IP['info']['clock_freq_mhz'][1]['APB']}|")
-    elif (IP['info']['bus'][0]=='AHBL'):
-        print(f"|{IP['info']['name']}|{IP['info']['cell_count'][0]['IP']}| {IP['info']['clock_freq_mhz'][0]['IP']} |")
-        print(f"|{IP['info']['name']}_AHBL|{IP['info']['cell_count'][1]['AHBL']}|{IP['info']['clock_freq_mhz'][1]['AHBL']}|")
-    elif (IP['info']['bus'][0]=='WB'):
-        print(f"|{IP['info']['name']}|{IP['info']['cell_count'][0]['IP']}| {IP['info']['clock_freq_mhz'][0]['IP']} |")
-        print(f"|{IP['info']['name']}_WB|{IP['info']['cell_count'][1]['WB']}|{IP['info']['clock_freq_mhz'][1]['WB']}|")
-
-    if "registers" in IP:
-
-        print("## The Programmer's Interface\n")
-        print("\n### Registers\n")
-
-        print("|Name|Offset|Reset Value|Access Mode|Description|")
-        print("|---|---|---|---|---|")
-        for r in IP["registers"]:
-            if isinstance(r["size"], int):
-                size = int(r["size"])
-            else:
-                size = get_param_default(r["size"])
-            if "init" in r:
-                reset_value = '0x' + r["init"].strip("'h?").zfill(8)
-            else:
-                reset_value = "0x00000000"
-            print("|{0}|{1}|{2}|{3}|{4}|".format(r["name"], hex(r["offset"])[2:].zfill(4), reset_value, r["mode"], r["description"]))
-    """
-    if "fifos" in IP:
-        f_indx = 0
-        for f in IP["fifos"]:
-            print("|{0}|{1}|{2}|{3}|{4}|".format(f"{f['name'].upper()}_LEVEL", hex(LEVEL_OFF + 0x10 * f_indx)[2:].zfill(4), "0x00000000", "r", f"{f['name'].upper()} level register."))
-            print("|{0}|{1}|{2}|{3}|{4}|".format(f"{f['name'].upper()}_THRESHOLD", hex(THRESHOLD_OFF + 0x10 * f_indx)[2:].zfill(4), "0x00000000", "w", f"{f['name'].upper()} level threshold register."))
-            print("|{0}|{1}|{2}|{3}|{4}|".format(f"{f['name'].upper()}_FLUSH", hex(FLUSH_OFF + 0x10 * f_indx)[2:].zfill(4),f"{f['name'].upper()}_FLUSH", "0x00000000", "w", f"{f['name'].upper()} flush register."))
-            f_indx = f_indx + 1
-    """
-    if "flags" in IP:
-        print("|{0}|{1}|{2}|{3}|{4}|".format("IM", hex(IM_OFF)[2:].zfill(4), "0x00000000", "w", "Interrupt Mask Register; write 1/0 to enable/disable interrupts; check the interrupt flags table for more details"))
-        print("|{0}|{1}|{2}|{3}|{4}|".format("RIS", hex(RIS_OFF)[2:].zfill(4), "0x00000000", "w", "Raw Interrupt Status; reflects the current interrupts status;check the interrupt flags table for more details"))
-        print("|{0}|{1}|{2}|{3}|{4}|".format("MIS", hex(MIS_OFF)[2:].zfill(4), "0x00000000", "w", "Masked Interrupt Status; On a read, this register gives the current masked status value of the corresponding interrupt. A write has no effect; check the interrupt flags table for more details"))
-        print("|{0}|{1}|{2}|{3}|{4}|".format("IC", hex(IC_OFF)[2:].zfill(4), "0x00000000", "w", "Interrupt Clear Register; On a write of 1, the corresponding interrupt (both raw interrupt and masked interrupt, if enabled) is cleared; check the interrupt flags table for more details"))
- 
-    if IP['clock']['gated']=='yes':
-        print("|{0}|{1}|{2}|{3}|{4}|".format("GCLK", hex(CLK_GATE_OFF)[2:].zfill(4), "0x00000000", "w", "Gated clock enable; 1: enable clock, 0: disable clock"))
-
-
-    if "registers" in IP:
-        for r in IP["registers"]:
-            print(f"\n### {r['name']} Register [Offset: {hex(r['offset'])}, mode: {r['mode']}]")
-            print(f"\n{r['description']}")
-            print_reg_bf(r)
-            if "fields" in r:
-                print("\n|bit|field name|width|description|")
-                print("|---|---|---|---|")
-                for f in r["fields"]:
-                    if isinstance(f["bit_width"], int):
-                        width = int(f["bit_width"])
-                    else:
-                        width = get_param_default(f["bit_width"])
-                    print("|{0}|{1}|{2}|{3}|".format(f["bit_offset"], f["name"], width, f["description"]))
-    
-    if IP['clock']['gated']=='yes':
-        print(f"\n### GCLK Register [Offset: {hex(CLK_GATE_OFF)}, mode: w]")
-        print(f"\n Gated clock enable register")
-        print("<img src=\"https://svg.wavedrom.com/{reg:[", end="")
-        size = 1    
-        print(f"{{name:'gclk_enable', bits:{size}}},", end="")
-        print(f"{{bits: {32-size}}}" , end="")
-        print("], config: {lanes: 2, hflip: true}} \"/>")
-        print("\n|bit|field name|width|description|")
-        print("|---|---|---|---|")
-        print("|{0}|{1}|{2}|{3}|".format("0", "gclk_enable", "1", "Gated clock enable; 1: enable clock, 0: disable clock"))
-    print()
-
-    """"    
-    if "fifos" in IP:
-        f_indx = 0
-        fields = [{'name':"", 'bit_offset':0, 'description':"", 'bit_width':0}]
-        fifo_reg = {"name":"", "size":0, "fields":fields}
-        for f in IP["fifos"]:
-            print(f"\n### {f['name'].upper()}_LEVEL Register [Offset: {hex(LEVEL_OFF + + 0x10 * f_indx)}, mode: r]")
-            fifo_reg['name'] = "{f['name'].upper()}_LEVEL}"
-            fifo_reg['size'] = f['address_width']
-            fields[0]['name'] = "level"
-            fields[0]['bit_offset'] = 0
-            fields[0]['bit_width'] = f['address_width']
-            fields[0]['description'] = "FIFO data level"
-            fifo_reg['fields'] = fields
-            print_reg_bf(fifo_reg)
-            print(f"\n### {f['name'].upper()}_THRESHOLD Register [Offset: {hex(THRESHOLD_OFF + + 0x10 * f_indx)}, mode: w]")
-            fifo_reg['name'] = "{f['name'].upper()}_THRESHOLD}"
-            fifo_reg['size'] = 1
-            fields[0]['bit_width'] = 1
-            fields[0]['description'] = "FIFO level threshold value"
-            fifo_reg['fields'] = fields
-            print_reg_bf(fifo_reg)
-            print(f"\n### {f['name'].upper()}_FLUSH Register [Offset: {hex(FLUSH_OFF + + 0x10 * f_indx)}, mode: w]")
-            fifo_reg['name'] = "{f['name'].upper()}_FLUSH}"
-            fifo_reg['size'] = 1
-            fields[0]['bit_width'] = 1
-            fields[0]['description'] = "FIFO flush"
-            fifo_reg['fields'] = fields
-            print_reg_bf(fifo_reg)
-            f_indx = f_indx + 1
-    """
-    if "flags" in IP:
-        c = 0;
-        print("\n### Interrupt Flags\n")
-        print("The wrapped IP provides four registers to deal with interrupts: IM, RIS, MIS and IC. These registers exist for all wrapper types.\n\nEach register has a group of bits for the interrupt sources/flags.")
-        print(f"- `IM` [offset: ``{hex(IM_OFF)}``]: is used to enable/disable interrupt sources.\n")
-        print(f"- `RIS` [offset: ``{hex(RIS_OFF)}``]: has the current interrupt status (interrupt flags) whether they are enabled or disabled.\n")
-        print(f"- `MIS` [offset: ``{hex(MIS_OFF)}``]: is the result of masking (ANDing) RIS by IM.\n")
-        print(f"- `IC` [offset: ``{hex(IC_OFF)}``]: is used to clear an interrupt flag.\n")
-        print("\nThe following are the bit definitions for the interrupt registers:\n")
-        print("|Bit|Flag|Width|Description|")
-        print("|---|---|---|---|")
+    """Generate concise IP documentation from fields actually present in YAML."""
+    info = IP["info"]
+    print(f"# {info['name']}\n")
+    if info.get("description"):
+        print(info["description"] + "\n")
+    bus = info.get("bus", [])
+    if isinstance(bus, str):
+        buses = [bus.upper()]
+    else:
+        buses = [str(item).upper() for item in bus]
+    print("## Interfaces\n")
+    print("Supported wrapper bus type(s): " + (", ".join(buses) if buses else "not specified") + ".\n")
+    print("## Registers\n")
+    if IP.get("registers"):
+        print("| Register | Offset | Width | Access | Description |")
+        print("|---|---:|---:|---|---|")
+        for reg in IP["registers"]:
+            width = _param_default(reg["size"], f"registers.{reg['name']}.size")
+            description = str(reg.get("description", "")).replace("|", "\\|")
+            print(f"| {reg['name']} | 0x{reg['offset']:04X} | {width} | {reg['mode']} | {description} |")
+    else:
+        print("No memory-mapped registers are defined.\n")
+    for reg in IP.get("registers", []):
+        if reg.get("fields"):
+            print(f"\n### {reg['name']} fields\n")
+            print("| Bit offset | Field | Width |")
+            print("|---:|---|---:|")
+            for field in reg["fields"]:
+                width = _param_default(field["bit_width"], f"registers.{reg['name']}.fields.{field['name']}.bit_width")
+                print(f"| {field['bit_offset']} | {field['name']} | {width} |")
+    if IP.get("flags"):
+        print("\n## Interrupt flags\n")
         for flag in IP["flags"]:
-            width = get_port_width(flag["port"])
-            if isinstance(width, int):
-                w = width
-            else:
-                w = get_param_default(width)
-            print(f"|{c}|{flag['name'].upper()}|{w}|{flag['description']}|")
-            c += w
-
-    if IP['clock']['gated']=='yes': 
-        print("### Clock Gating")
-        print("The IP includes a clock gating feature that allows selective activation and deactivation of the clock using the ``GCLK`` register. This capability is implemented through the ``ef_util_gating_cell`` module, which is part of the common modules library, [ef_util_lib.v](https://github.com/efabless/EF_IP_UTIL/blob/main/hdl/ef_util_lib.v). By default, the clock gating is disabled. To enable behavioral implmentation clock gating, only for simulation purposes, you should define the ``CLKG_GENERIC`` macro. Alternatively, define the ``CLKG_SKY130_HD`` macro if you wish to use the SKY130 HD library clock gating cell, ``sky130_fd_sc_hd__dlclkp_4``.")
-        print("")
-        print("**Note:** If you choose the [OpenLane2](https://github.com/efabless/openlane2) flow for implementation and would like to enable the clock gating feature, you need to add ``CLKG_SKY130_HD`` macro to the ``VERILOG_DEFINES`` configuration variable. Update OpenLane2 YAML configuration file as follows: ")
-        print("```")
-        print("VERILOG_DEFINES:") 
-        print("- CLKG_SKY130_HD")
-        print("```")
-
-    
-
-    # if "firmware_guidelines" in IP['info']:
-    #     print ("## F/W Usage Guidelines:")
-    #     print (IP['info']['firmware_guidelines'])
-
-    # print("## Drivers Documentation:")
-    # print(f"Driver documentation for {IP['info']['name']} is available [here](https://github.com/efabless/{IP['info']['name']}/blob/main/fw/README.md).")
-    # print(f"You can also find a C example application using {IP['info']['name']} drivers [here]().")
-    ip_name = IP["info"]["name"].lstrip("EF_")
-    print("## Firmware Drivers:")
-    print(f'Firmware drivers for {IP["info"]["name"]} can be found in the [Drivers](https://github.com/efabless/EFIS/tree/main/Drivers) directory in the [EFIS](https://github.com/efabless/EFIS) (Efabless Firmware Interface Standard) repo. {IP["info"]["name"]} driver documentation  is available [here](https://github.com/efabless/EFIS/blob/main/Drivers/Docs/{IP["info"]["name"]}/README.md).')
-    print(f'You can also find an example C application using the {IP["info"]["name"]} drivers [here](https://github.com/efabless/EFIS/tree/main/Drivers/Docs/{IP["info"]["name"]}/example).')
-
-    print("## Installation:")
-    print("You can install the IP either by cloning this repository or by using [IPM](https://github.com/efabless/IPM).")
-    print("### 1. Using [IPM](https://github.com/efabless/IPM):")
-    print("- [Optional] If you do not have IPM installed, follow the installation guide [here](https://github.com/efabless/IPM/blob/main/README.md)")
-    print(f'- After installing IPM, execute the following command ```ipm install {IP["info"]["name"]}```.')
-    print("> **Note:** This method is recommended as it automatically installs [EF_IP_UTIL](https://github.com/efabless/EF_IP_UTIL.git) as a dependency.")
-    print("### 2. Cloning this repo: ")
-    print("- Clone [EF_IP_UTIL](https://github.com/efabless/EF_IP_UTIL.git) repository, which includes the required modules from the common modules library, [ef_util_lib.v](https://github.com/efabless/EF_IP_UTIL/blob/main/hdl/ef_util_lib.v).")
-    print("```git clone https://github.com/efabless/EF_IP_UTIL.git```")
-    print("- Clone the IP repository")
-    print(f"```git clone {IP['info']['repo']}```")
-    
-    print("\n### The Wrapped IP Interface \n")
-    print(">**_NOTE:_** This section is intended for advanced users who wish to gain more information about the interface of the wrapped IP, in case they want to create their own wrappers.")
-    print("")
-    print(f'<img src="docs/_static/{IP["info"]["name"]}.svg" width="600"/>')
-
-    if "parameters" in IP:
-        print("\n#### Module Parameters \n")
-        print("|Parameter|Description|Default Value|")
-        print("|---|---|---|")      
+            print(f"- **{flag['name']}**: {flag.get('description', '')} (source: `{flag['port']}`)")
+    if IP.get("parameters"):
+        print("\n## Parameters\n")
+        print("| Parameter | Default | Description |")
+        print("|---|---|---|")
         for parameter in IP["parameters"]:
-            print(f"|{parameter['name']}|{parameter['description']}|{parameter['default']}|")
+            print(f"| {parameter['name']} | {parameter['default']} | {parameter.get('description', '')} |")
+    if IP.get("ports"):
+        print("\n## Wrapped-IP ports\n")
+        print("| Port | Direction | Width | Description |")
+        print("|---|---|---:|---|")
+        for port in IP["ports"]:
+            print(f"| {port['name']} | {port['direction']} | {_param_default(port['width'], f'ports.{port["name"]}.width')} | {port.get('description', '')} |")
+    if IP.get("external_interface"):
+        print("\n## External interfaces\n")
+        print("| Name | IP port | Direction | Width | Description |")
+        print("|---|---|---|---:|---|")
+        for interface in IP["external_interface"]:
+            print(f"| {interface['name']} | {interface['port']} | {interface['direction']} | {interface['width']} | {interface.get('description', '')} |")
+    if _explicit_power_pins():
+        power = _power_pins()
+        print(f"\n## Power pins\n\nSupply: `{power['supply']}`  \nGround: `{power['ground']}`\n")
+    if _clock_gated():
+        print("\n## Clock gating\n\nClock gating is enabled through the `GCLK` register. In DFT mode, `sc_testmode` forces the gated clock on.\n")
 
-    if "ports" or "external_interface" in IP:
-        print("\n#### Ports \n")
-        print("|Port|Direction|Width|Description|")
-        print("|---|---|---|---|")
-        if "external_interface" in IP:
-            for port in IP["external_interface"]:
-                print(f"|{port['name']}|{port['direction']}|{port['width']}|{port['description']}|")      
-        if "ports" in IP:
-            for port in IP["ports"]:
-                print(f"|{port['name']}|{port['direction']}|{port['width']}|{port['description']}|")
-
-    print ("## Run cocotb UVM Testbench:")
-    print ("In IP directory run:")
-    print (" ```shell")
-    print (" cd verify/uvm-python/")
-    print (" ```")
-    print (" ##### To run testbench for design with certain bus type ")
-    print (" To run all tests:")
-    print (" ```shell")
-    print (" make run_all_tests BUS_TYPE=<bus_type>")                    
-    print (" ```")
-    print (" To run a certain test:")
-    print (" ```shell")
-    print (" make run_<test_name> BUS_TYPE=<bus_type>")
-    print (" ```")
-    print (" To run all tests with a tag: ")
-    print (" ```shell")
-    print (" make run_all_tests TAG=<new_tag> BUS_TYPE=<bus_type>")
-    print (" ```")
-    
-    if "References" in IP['info']:
-        print("# References:\n")
-        print(IP['info']['References'])
-          
-      
 def print_help():
-   print(f"Usage: {sys.argv[0]} ip.yml|ip.json -apb|-ahbl|-wb -tb|-ch|-md")
-   print("Options:")
-   print("\t-apb : generate APB wrapper")
-   print("\t-ahbl: generate AHBL wrapper")
-   print("\t-tb  : generate a Verilog testbench for the generated bus wrapper")
-   print("\t-ch  : generate a C header file containing the register definitions")
-   print("\t-dft  : generate wrapper for dft")
-   print("Arguments:")
-   print("\tip.yml: A YAML file that contains the IP definition")
-
+    print("Usage: wrapgen.py IP.yml|-json [-wb|-apb|-ahbl] [-tb|-ch|-md] [-dft] [-o OUTPUT] [--check]")
+    print("  -wb       Generate a Wishbone wrapper")
+    print("  -apb      Generate an APB wrapper")
+    print("  -ahbl     Generate an AHB-Lite wrapper")
+    print("  -tb       Generate a starter Verilog testbench")
+    print("  -ch       Generate a C register header")
+    print("  -md       Generate Markdown documentation")
+    print("  -dft      Enable DFT wrapper port/clock-gating behavior")
+    print("  -o FILE   Write output to FILE instead of stdout")
+    print("  --check   Validate the configuration without generating output")
 
 def exit_with_message(msg):
-   print(msg)
-   sys.exit(f"Usage: {sys.argv[0]} ip.yml|ip.json -apb|-ahbl|-wb -tb|-ch|-md")   
+    _error(msg)
 
 def process_fifos():
-    level_fields = [{'name':"level", 'bit_offset':0, 'description':"FIFO Level", 'bit_width':0, 'bit_access':"no"}]
-    fifo_level_reg = {"name":"level", "size":0, 'description': "", 'fifo':"no", 'read_port':"", 'fields':level_fields}
+    """Expand FIFO descriptions into ordinary memory-mapped registers."""
+    registers = IP.setdefault("registers", [])
+    for index, fifo in enumerate(IP.get("fifos", [])):
+        required = ("name", "address_width", "level_port", "threshold_port", "flush_port")
+        missing = [key for key in required if key not in fifo]
+        if missing:
+            _error(f"fifos[{index}] is missing required key(s): {', '.join(missing)}")
+        name = str(fifo["name"]).upper()
+        width = fifo["address_width"]
+        registers.extend([
+            {
+                "name": f"{name}_LEVEL", "size": width, "mode": "r", "fifo": False,
+                "offset": LEVEL_OFF + 0x10 * index, "description": f"{name} Level Register",
+                "read_port": fifo["level_port"],
+            },
+            {
+                "name": f"{name}_THRESHOLD", "size": width, "mode": "w", "fifo": False,
+                "offset": THRESHOLD_OFF + 0x10 * index, "description": f"{name} Threshold Register",
+                "write_port": fifo["threshold_port"],
+            },
+            {
+                "name": f"{name}_FLUSH", "size": 1, "mode": "w", "fifo": False,
+                "offset": FLUSH_OFF + 0x10 * index, "description": f"{name} Flush Register",
+                "write_port": fifo["flush_port"], "auto_clear": True,
+            },
+        ])
 
-    threshold_fields = [{'name':"threshold", 'bit_offset':0, 'description':"FIFO Level Threshold", 'bit_width':0, 'bit_access':"no"}]
-    fifo_threshold_reg = {"name":"threshold", "size":0, 'description': "", 'fifo':"no", "fields":threshold_fields}
+def validate_ip_config(bus_type=None, is_dft=False):
+    """Validate structure and cross-references before emitting any HDL."""
+    if not isinstance(IP, dict):
+        _error("The configuration root must be a YAML/JSON mapping.")
+    for key in ("info", "clock", "reset"):
+        if not isinstance(IP.get(key), dict):
+            _error(f"Missing required top-level mapping: {key}:")
+    info = IP["info"]
+    IP["clock"].setdefault("gated", False)
+    for key in ("name",):
+        if key not in info:
+            _error(f"info.{key} is required.")
+    _identifier(info["name"], "info.name")
+    _identifier(IP["clock"].get("name"), "clock.name")
+    _identifier(IP["reset"].get("name"), "reset.name")
+    if IP["clock"]["name"] == IP["reset"]["name"]:
+        _error("clock.name and reset.name must be different signals.")
+    reset_level = IP["reset"].get("level")
+    if isinstance(reset_level, bool) or reset_level not in (0, 1):
+        _error("reset.level must be integer 0 (active low) or 1 (active high).")
 
-    flush_fields = [{'name':"flush", 'bit_offset':0, 'description':"FIFO Flush", 'bit_width':0, 'bit_access':"no"}]
-    fifo_flush_reg = {"name":"flush", "size":0, 'fifo':"no", "fields":flush_fields}
+    # Normalize optional collections so the emitters have predictable inputs.
+    for key in ("parameters", "ports", "external_interface", "registers", "flags", "fifos"):
+        if key not in IP or IP[key] is None:
+            IP[key] = []
+        if not isinstance(IP[key], list):
+            _error(f"{key} must be a list.")
 
-    f_indx = 0
-        
-    if "fifos" in IP:
-        for f in IP["fifos"]:
-            fifo_level_reg['name'] = f"{f['name'].upper()}_LEVEL"
-            fifo_level_reg['size'] = f['address_width']
-            fifo_level_reg['mode'] = "r"
-            fifo_level_reg['bit_access'] = "no"
-            fifo_level_reg['offset'] = LEVEL_OFF + 0x10 * f_indx
-            fifo_level_reg['description'] = f"{f['name'].upper()} Level Register"
-            level_fields[0]['name'] = "level"
-            level_fields[0]['bit_offset'] = 0
-            level_fields[0]['bit_width'] = f['address_width']
-            level_fields[0]['description'] = "FIFO data level"
-            level_fields[0]['read_port'] = f['level_port'] 
-            fifo_level_reg['fields'] = level_fields
-            #print(type(IP['registers']))
-            x = dict()
-            x = copy.deepcopy(fifo_level_reg)
-            IP['registers'].append(x)
+    param_names = set()
+    for index, param in enumerate(IP["parameters"]):
+        _identifier(param.get("name"), f"parameters[{index}].name")
+        if param["name"] in param_names:
+            _error(f"Duplicate parameter name: {param['name']}.")
+        if "default" not in param:
+            _error(f"parameters[{index}] ({param['name']}) is missing default.")
+        param_names.add(param["name"])
 
-            fifo_threshold_reg['name'] = f"{f['name'].upper()}_THRESHOLD"
-            fifo_threshold_reg['size'] = f['address_width']
-            fifo_threshold_reg['mode'] = "w"
-            #fifo_threshold_reg['write_port'] = f['threshold_port'] 
-            fifo_threshold_reg['offset'] = THRESHOLD_OFF + 0x10 * f_indx
-            fifo_threshold_reg['description'] = f"{f['name'].upper()} Level Threshold Register"
-            threshold_fields[0]['bit_width'] = f['address_width']
-            threshold_fields[0]['description'] = "FIFO level threshold value"
-            threshold_fields[0]['write_port'] = f['threshold_port'] 
-            fifo_threshold_reg['fields'] = threshold_fields
-            x = dict()
-            x = copy.deepcopy(fifo_threshold_reg)
-            IP['registers'].append(x)
+    port_names = set()
+    port_directions = {}
+    for index, port in enumerate(IP["ports"]):
+        _identifier(port.get("name"), f"ports[{index}].name")
+        if port["name"] in port_names:
+            _error(f"Duplicate IP port name: {port['name']}.")
+        width = _param_default(port.get("width"), f"ports[{index}].width")
+        if width < 1:
+            _error(f"ports[{index}].width must resolve to a positive integer.")
+        if port.get("direction") not in ("input", "output", "inout"):
+            _error(f"ports[{index}].direction must be input, output, or inout.")
+        port_names.add(port["name"])
+        port_directions[port["name"]] = port["direction"]
 
-            fifo_flush_reg['name'] = f"{f['name'].upper()}_FLUSH"
-            fifo_flush_reg['size'] = 1
-            fifo_flush_reg['mode'] = "w"
-            #fifo_flush_reg['write_port'] = f['flush_port']
-            fifo_flush_reg['offset'] = FLUSH_OFF + + 0x10 * f_indx
-            fifo_flush_reg['description'] = f"{f['name'].upper()} Flush Register"
-            flush_fields[0]['bit_width'] = 1
-            flush_fields[0]['description'] = "FIFO flush"
-            flush_fields[0]['auto_clear'] = True
-            flush_fields[0]['write_port'] = f['flush_port']
-            fifo_flush_reg['fields'] = flush_fields
-            x = dict()
-            x = copy.deepcopy(fifo_flush_reg)
-            IP['registers'].append(x)
-            
-            #print(fifo_flush_reg['offset'])
+    external_names = set()
+    external_directions = {}
+    external_widths = {}
+    target_port_names = set()
+    for index, interface in enumerate(IP["external_interface"]):
+        _identifier(interface.get("name"), f"external_interface[{index}].name")
+        _identifier(interface.get("port"), f"external_interface[{index}].port")
+        if interface["name"] in external_names:
+            _error(f"Duplicate external interface name: {interface['name']}.")
+        if interface["port"] in target_port_names:
+            _error(f"Duplicate wrapped-IP external port mapping: {interface['port']}.")
+        if interface.get("direction") not in ("input", "output", "inout"):
+            _error(f"external_interface[{index}].direction must be input, output, or inout.")
+        if not isinstance(interface.get("width"), int) or isinstance(interface.get("width"), bool) or interface["width"] < 1:
+            _error(f"external_interface[{index}].width must be a positive integer.")
+        if "sync" in interface:
+            interface["sync"] = _boolean_setting(interface["sync"], f"external_interface[{index}] ({interface['name']}).sync")
+        if interface.get("sync", False) and interface["direction"] != "input":
+            _error(f"external_interface[{index}] ({interface['name']}): synchronizers are only supported on input interfaces.")
+        external_names.add(interface["name"])
+        external_directions[interface["name"]] = interface["direction"]
+        external_widths[interface["name"]] = interface["width"]
+        target_port_names.add(interface["port"])
 
-            f_indx = f_indx + 1
+    if external_names & port_names:
+        collision = sorted(external_names & port_names)[0]
+        _error(f"Signal {collision!r} is declared in both external_interface and ports.")
+    if target_port_names & port_names:
+        collision = sorted(target_port_names & port_names)[0]
+        _error(f"Wrapped-IP port {collision!r} is mapped by both external_interface and ports.")
+    internal_names = {IP["clock"]["name"], IP["reset"]["name"]}
+    if internal_names & (port_names | external_names):
+        collision = sorted(internal_names & (port_names | external_names))[0]
+        _error(f"Signal {collision!r} collides with the configured clock/reset connection.")
+    if internal_names & target_port_names:
+        collision = sorted(internal_names & target_port_names)[0]
+        _error(f"Wrapped-IP port {collision!r} is used as both clock/reset and an external interface.")
 
-def main():
-    global IP
+    power = _power_pins()
+    if power["supply"] == power["ground"]:
+        _error("power.supply and power.ground must have different names.")
+    if power["supply"] in (IP["clock"]["name"], IP["reset"]["name"]) or power["ground"] in (IP["clock"]["name"], IP["reset"]["name"]):
+        _error("Configured power pin names cannot collide with the clock or reset signal names.")
+    if power["supply"] in external_names or power["ground"] in external_names or power["supply"] in target_port_names or power["ground"] in target_port_names:
+        _error("Power pin names cannot collide with external_interface names or target ports.")
+    if power["supply"] in port_names or power["ground"] in port_names:
+        _error("Power pin names are wrapper-level ports; do not also list them under ports.")
 
-    opts = [opt for opt in sys.argv[1:] if opt.startswith("-")]
-    args = [arg for arg in sys.argv[1:] if not arg.startswith("-")]
+    # These names are introduced by the bus-wrapper port macros, not by the
+    # user YAML. Catch collisions before they become confusing HDL diagnostics.
+    bus_port_names = {
+        "WB": {"clk_i", "rst_i", "adr_i", "dat_i", "dat_o", "sel_i", "cyc_i", "stb_i", "ack_o", "we_i", "IRQ"},
+        "APB": {"PCLK", "PRESETn", "PADDR", "PSEL", "PENABLE", "PWRITE", "PWDATA", "PRDATA", "PREADY", "PSLVERR", "IRQ"},
+        "AHBL": {"HCLK", "HRESETn", "HADDR", "HTRANS", "HWRITE", "HSIZE", "HBURST", "HPROT", "HWDATA", "HRDATA", "HREADY", "HREADYOUT", "HRESP", "IRQ"},
+    }
+    reserved_wrapper_names = set(bus_port_names.get(bus_type, set()))
+    if is_dft:
+        reserved_wrapper_names.add("sc_testmode")
+    for label, names in (("clock.name", {IP["clock"]["name"]}),
+                         ("reset.name", {IP["reset"]["name"]}),
+                         ("power pins", {power["supply"], power["ground"]}),
+                         ("external_interface", external_names),
+                         ("ports", port_names)):
+        collision = sorted(names & reserved_wrapper_names)
+        if collision:
+            _error(f"{label} name {collision[0]!r} collides with a {bus_type} wrapper port.")
 
-    if "--help" in opts:
-        print_help()
-        sys.exit(0)
+    for index, fifo in enumerate(IP["fifos"]):
+        for key in ("name", "register", "type", "data_port", "control_port", "address_width", "level_port", "threshold_port", "flush_port"):
+            if key not in fifo:
+                _error(f"fifos[{index}] is missing required key {key!r}.")
+        _identifier(fifo["name"], f"fifos[{index}].name")
+        _identifier(fifo["register"], f"fifos[{index}].register")
+        if fifo["type"] not in ("read", "write"):
+            _error(f"fifos[{index}].type must be 'read' or 'write'.")
+        for key in ("data_port", "control_port", "level_port", "threshold_port", "flush_port"):
+            if fifo.get(key) not in port_names:
+                _error(f"fifos[{index}].{key} references undeclared IP port {fifo.get(key)!r}.")
+        expected_fifo_directions = {
+            "data_port": "input" if fifo["type"] == "write" else "output",
+            "control_port": "input",
+            "level_port": "output",
+            "threshold_port": "input",
+            "flush_port": "input",
+        }
+        for key, expected in expected_fifo_directions.items():
+            actual = port_directions[fifo[key]]
+            if actual != expected:
+                _error(f"fifos[{index}].{key} ({fifo[key]!r}) must be an IP {expected} port, but is declared {actual}.")
+        address_width = _param_default(fifo.get("address_width"), f"fifos[{index}].address_width")
+        if _port_width(fifo["level_port"]) != address_width or _port_width(fifo["threshold_port"]) != address_width:
+            _error(f"fifos[{index}]: level_port and threshold_port widths must match address_width ({address_width}).")
+        if _port_width(fifo["flush_port"]) != 1 or _port_width(fifo["control_port"]) != 1:
+            _error(f"fifos[{index}]: flush_port and control_port must be one bit wide.")
 
-    if "-apb" in opts:
-        bus_type = "APB"
-    elif "-ahbl" in opts:   
-        bus_type = "AHBL"
-    elif "-wb" in opts:   
-        bus_type = "WB"
-    else:
-        if  "-md" not in opts and "-ch" not in opts:
-            exit_with_message("You must specify a bus type using -wb, -apb or -ahbl option.")
-
-    if ".yaml" not in args[0] and ".yml" not in args[0] and ".json" not in args[0]:
-        exit_with_message("First argument must be an IP description file in YAML or JSON format.")
-    
-    if ".json" in args[0]:
-        with open(args[0], "r") as jfile:
-            try:
-                IP = json.load(jfile)
-            except Exception:
-                raise sys.exit("Error loading the JSON file! Please check the file for syntax errors; you may use jsonlint for this.")
-    else:   
-        with open(args[0], "r") as stream:
-            try:
-                IP=yaml.safe_load(stream)
-            except Exception:
-                raise sys.exit("Error loading the YAML file! Please check the file for syntax errors; you may use yamllint for this.")
-
-    # set the offset for the irq and fifo registers
-    if "irq_reg_offset" in IP['info']:
-        INT_REG_OFF = IP['info']['irq_reg_offset']
-        IC_OFF          = 0x0C + INT_REG_OFF
-        RIS_OFF         = 0x08 + INT_REG_OFF
-        IM_OFF          = 0x00 + INT_REG_OFF
-        MIS_OFF         = 0x04 + INT_REG_OFF
-    if "fifo_reg_offset" in IP['info']:
-        FIFO_REG_OFF = IP['info']['fifo_reg_offset']
-        FLUSH_OFF       = 0x8 + FIFO_REG_OFF
-        THRESHOLD_OFF   = 0x4 + FIFO_REG_OFF
-        LEVEL_OFF       = 0x0 + FIFO_REG_OFF    
-
+    # Expand FIFO-generated registers only after the source collections are checked.
     process_fifos()
-    IP['registers'].sort(key=lambda reg: reg['offset'], reverse=False)
-    
-    #orig_list.sort(key=lmbda x: x.count, reverse=false)
+    seen_reg_names = set()
+    seen_offsets = {}
+    addr_limit = 1 << BUS_AW
+    for index, reg in enumerate(IP["registers"]):
+        where = f"registers[{index}]"
+        _identifier(reg.get("name"), f"{where}.name")
+        name = reg["name"]
+        if name in seen_reg_names:
+            _error(f"Duplicate register name: {name}.")
+        seen_reg_names.add(name)
+        reserved_reg_names = set()
+        if IP["flags"]:
+            reserved_reg_names.update(("IM", "MIS", "RIS", "IC"))
+        if _clock_gated():
+            reserved_reg_names.add("GCLK")
+        if name in reserved_reg_names:
+            _error(f"Register name {name!r} is reserved for an automatically generated register.")
+        if reg.get("mode") not in ("r", "w", "rw"):
+            _error(f"{where} ({name}).mode must be 'r', 'w', or 'rw'.")
+        if not isinstance(reg.get("offset"), int) or isinstance(reg.get("offset"), bool) or reg["offset"] < 0:
+            _error(f"{where} ({name}).offset must be a non-negative integer.")
+        if reg["offset"] % 4:
+            _error(f"{where} ({name}).offset 0x{reg['offset']:X} is not 32-bit aligned.")
+        if reg["offset"] + 4 > addr_limit:
+            _error(f"{where} ({name}).offset exceeds the {BUS_AW}-bit bus address range.")
+        if reg["offset"] in seen_offsets:
+            _error(f"Register offset collision at 0x{reg['offset']:X}: {seen_offsets[reg['offset']]} and {name}.")
+        seen_offsets[reg["offset"]] = name
+        size = _param_default(reg.get("size"), f"{where} ({name}).size")
+        if not 1 <= size <= 32:
+            _error(f"{where} ({name}).size must resolve to a value from 1 through 32.")
+        mode = reg["mode"]
+        for option in ("auto_clear", "byte_access"):
+            if option in reg:
+                reg[option] = _boolean_setting(reg[option], f"{where} ({name}).{option}")
+        fields = reg.get("fields", [])
+        if not isinstance(fields, list):
+            _error(f"{where} ({name}).fields must be a list when provided.")
+        if _is_fifo_register(reg):
+            if fields:
+                _error(f"{where} ({name}): fifo: true registers use the fifos: mapping and must not define fields.")
+            continue
+        coverage = [False] * size
+        field_names = set()
+        for field_index, field in enumerate(fields):
+            if not isinstance(field, dict):
+                _error(f"{where} ({name}).fields[{field_index}] must be a mapping.")
+            fwhere = f"{where} ({name}).fields[{field_index}]"
+            _identifier(field.get("name"), f"{fwhere}.name")
+            if field["name"] in field_names:
+                _error(f"{fwhere}: duplicate field name {field['name']!r}.")
+            field_names.add(field["name"])
+            offset = field.get("bit_offset")
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                _error(f"{fwhere}.bit_offset must be a non-negative integer.")
+            width = _param_default(field.get("bit_width"), f"{fwhere}.bit_width")
+            if width < 1 or offset + width > size:
+                _error(f"{fwhere} spans bits {offset} through {offset + width - 1}, outside {name}[{size-1}:0].")
+            for bit in range(offset, offset + width):
+                if coverage[bit]:
+                    _error(f"{fwhere} overlaps another field at bit {bit}.")
+                coverage[bit] = True
+            if "auto_clear" in field:
+                field["auto_clear"] = _boolean_setting(field["auto_clear"], f"{fwhere}.auto_clear")
+            if mode in ("r", "rw") and not isinstance(field.get("read_port"), str):
+                _error(f"{fwhere}.read_port is required for mode {mode}.")
+            if mode in ("w", "rw") and not isinstance(field.get("write_port"), str):
+                _error(f"{fwhere}.write_port is required for mode {mode}.")
+        fields.sort(key=lambda field: field["bit_offset"])
+        if mode == "r" and not fields and not isinstance(reg.get("read_port"), str):
+            _error(f"{where} ({name}) needs read_port or fields with read_port entries.")
+        if mode == "w" and not fields and not isinstance(reg.get("write_port"), str):
+            _error(f"{where} ({name}) needs write_port or fields with write_port entries.")
+        if mode == "rw":
+            if fields:
+                if not all(coverage):
+                    _error(f"{where} ({name}): rw fields must cover the full register without gaps.")
+            elif not (isinstance(reg.get("read_port"), str) and isinstance(reg.get("write_port"), str)):
+                _error(f"{where} ({name}) in rw mode needs both read_port and write_port, or complete fields.")
+        if reg.get("auto_clear", False) and mode != "w":
+            _error(f"{where} ({name}): auto_clear is only valid for write-only registers.")
+        if any(field.get("auto_clear", False) for field in fields) and mode != "w":
+            _error(f"{where} ({name}): field auto_clear is only valid for write-only registers.")
+        if reg.get("auto_clear", False) and fields:
+            _error(f"{where} ({name}): do not combine register-level auto_clear with field-level definitions.")
+        if reg.get("byte_access", False) and (size != 32 or bus_type not in (None, "APB")):
+            _error(f"{where} ({name}): byte_access requires a 32-bit APB register.")
 
-    if "-tb" in opts:
-        print_tb(bus_type)
-    elif "-ch" in opts:
-        print_reg_def()
-    elif "-md" in opts:
-        print_md_tables()
-        #print_bf()
-    else:
-        print_bus_wrapper(bus_type, is_dft="-dft" in opts)
-  
-if __name__ == '__main__':
-    main()
+    for index, fifo in enumerate(IP["fifos"]):
+        if fifo["register"] not in seen_reg_names:
+            _error(f"fifos[{index}].register {fifo['register']!r} does not name a declared register.")
+        matching = next(reg for reg in IP["registers"] if reg["name"] == fifo["register"])
+        if not _is_fifo_register(matching):
+            _error(f"fifos[{index}].register {fifo['register']!r} must refer to a register with fifo: true.")
+        expected_mode = "w" if fifo["type"] == "write" else "r"
+        if matching["mode"] != expected_mode:
+            _error(f"fifos[{index}].register {fifo['register']!r} must use mode {expected_mode!r} for FIFO type {fifo['type']!r}.")
+        if _param_default(matching["size"], f"registers.{matching['name']}.size") != _port_width(fifo["data_port"]):
+            _error(f"fifos[{index}]: data_port width must match register {matching['name']!r} width.")
+
+    # Reserved windows owned by interrupt and clock-gating registers.
+    reserved = []
+    if IP["flags"]:
+        reserved.append((INT_REG_OFF, INT_REG_OFF + 0x10, "interrupt registers"))
+    if _clock_gated():
+        reserved.append((CLK_GATE_OFF, CLK_GATE_OFF + 4, "GCLK register"))
+    for offset, name in seen_offsets.items():
+        for start, end, owner in reserved:
+            if start <= offset < end:
+                _error(f"Register {name} at 0x{offset:X} overlaps the reserved {owner} window 0x{start:X}-0x{end-1:X}.")
+
+    total_flag_width = sum(_port_width(flag.get("port")) for flag in IP["flags"])
+    if total_flag_width > 32:
+        _error(f"Interrupt flags occupy {total_flag_width} bits; the generated IRQ registers support at most 32 bits.")
+    flag_names = set()
+    for index, flag in enumerate(IP["flags"]):
+        _identifier(flag.get("name"), f"flags[{index}].name")
+        if flag["name"] in flag_names:
+            _error(f"Duplicate interrupt flag name: {flag['name']}.")
+        if flag["name"] in port_names:
+            _error(f"Interrupt flag name {flag['name']!r} collides with an IP port.")
+        flag_names.add(flag["name"])
+        if flag.get("port") not in port_names:
+            _error(f"flags[{index}] ({flag.get('name')}): port {flag.get('port')!r} is not declared under ports.")
+        if port_directions[flag["port"]] != "output":
+            _error(f"flags[{index}] ({flag['name']}): source port {flag['port']!r} must be declared as an IP output.")
+
+    # Register signal references may be slices (e.g. bus[7:0]). Validate both
+    # the base port name and its direction from the wrapped IP's perspective.
+    def check_register_signal(reg_name, reference, expected_direction, context, expected_width=None):
+        if not isinstance(reference, str) or not reference.strip():
+            _error(f"register {reg_name}: {context} must be a non-empty signal expression.")
+        base = re.match(r"^([A-Za-z_][A-Za-z0-9_$]*)", reference.strip())
+        if not base:
+            _error(f"register {reg_name}: cannot parse signal expression {reference!r} in {context}.")
+        signal = base.group(1)
+        if signal not in port_names and signal not in external_names:
+            _error(f"register {reg_name}: signal {reference!r} references undeclared IP or external port {signal!r}.")
+        actual_direction = port_directions.get(signal, external_directions.get(signal))
+        if actual_direction != expected_direction:
+            _error(f"register {reg_name}: {context} {reference!r} must connect to an IP {expected_direction} port, but {signal!r} is declared {actual_direction}.")
+
+        # Check directly-sized identifiers and constant part-selects. Leave
+        # more complex legal expressions to the HDL compiler.
+        match = re.fullmatch(r"\s*[A-Za-z_][A-Za-z0-9_$]*\s*(?:\[\s*(\d+)\s*(?::\s*(\d+)\s*)?\])?\s*", reference)
+        if match and expected_width is not None:
+            declared_width = _port_width(signal) if signal in port_names else external_widths[signal]
+            if match.group(1) is None:
+                connected_width = declared_width
+            else:
+                msb = int(match.group(1))
+                lsb = int(match.group(2)) if match.group(2) is not None else msb
+                connected_width = abs(msb - lsb) + 1
+                if max(msb, lsb) >= declared_width:
+                    _error(f"register {reg_name}: signal slice {reference!r} exceeds declared width {declared_width}.")
+            if connected_width != expected_width:
+                _error(f"register {reg_name}: {context} {reference!r} is {connected_width} bits wide; expected {expected_width}.")
+
+    for reg in IP["registers"]:
+        if _is_fifo_register(reg):
+            continue
+        reg_width = _param_default(reg["size"], f"registers.{reg['name']}.size")
+        for key, expected in (("read_port", "output"), ("write_port", "input")):
+            if key in reg:
+                check_register_signal(reg["name"], reg[key], expected, key, reg_width)
+        for field in reg.get("fields", []):
+            field_width = _param_default(field["bit_width"], f"registers.{reg['name']}.fields.{field['name']}.bit_width")
+            for key, expected in (("read_port", "output"), ("write_port", "input")):
+                if key in field:
+                    check_register_signal(reg["name"], field[key], expected, f"field {field['name']}.{key}", field_width)
+
+
+def _load_config(filename):
+    path = Path(filename)
+    if not path.is_file():
+        _error(f"Input file does not exist or is not a file: {path}")
+    try:
+        if path.suffix.lower() == ".json":
+            with path.open("r", encoding="utf-8") as stream:
+                data = json.load(stream)
+        elif path.suffix.lower() in (".yaml", ".yml"):
+            with path.open("r", encoding="utf-8") as stream:
+                data = yaml.safe_load(stream)
+        else:
+            _error(f"Unsupported input extension {path.suffix!r}; expected .yaml, .yml, or .json.")
+    except json.JSONDecodeError as exc:
+        _error(f"JSON parse error in {path}:{exc.lineno}:{exc.colno}: {exc.msg}")
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f"{path}:{mark.line + 1}:{mark.column + 1}" if mark else str(path)
+        _error(f"YAML parse error at {location}: {exc}")
+    except OSError as exc:
+        _error(f"Could not read {path}: {exc}")
+    if not isinstance(data, dict):
+        _error("The configuration file must contain a top-level mapping.")
+    return data
+
+
+def main(argv=None):
+    global IP, BUS_AW, INT_REG_OFF, FIFO_REG_OFF, CLK_GATE_OFF
+    global IC_OFF, RIS_OFF, IM_OFF, MIS_OFF, FLUSH_OFF, THRESHOLD_OFF, LEVEL_OFF
+
+    parser = argparse.ArgumentParser(add_help=True, description="Generate APB, AHB-Lite, or Wishbone IP wrappers.")
+    parser.add_argument("config", help="IP description in YAML or JSON format")
+    bus_group = parser.add_mutually_exclusive_group()
+    bus_group.add_argument("-apb", action="store_true", help="generate APB wrapper")
+    bus_group.add_argument("-ahbl", action="store_true", help="generate AHB-Lite wrapper")
+    bus_group.add_argument("-wb", action="store_true", help="generate Wishbone wrapper")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("-tb", action="store_true", help="generate testbench")
+    mode_group.add_argument("-ch", action="store_true", help="generate C register header")
+    mode_group.add_argument("-md", action="store_true", help="generate Markdown documentation")
+    parser.add_argument("-dft", action="store_true", help="enable DFT wrapper behavior")
+    parser.add_argument("-o", "--output", help="write generated output to this file")
+    parser.add_argument("--check", action="store_true", help="validate configuration only")
+    parser.add_argument("--debug", action="store_true", help="show traceback for unexpected errors")
+    args = parser.parse_args(argv)
+
+    bus_type = "APB" if args.apb else "AHBL" if args.ahbl else "WB" if args.wb else None
+    if not (args.md or args.ch or args.check) and bus_type is None:
+        parser.error("select one bus type: -wb, -apb, or -ahbl")
+    if args.dft and (args.md or args.ch or args.tb):
+        parser.error("-dft is applicable only when generating an RTL wrapper")
+
+    try:
+        IP = _load_config(args.config)
+        info = IP.get("info", {}) if isinstance(IP.get("info", {}), dict) else {}
+        BUS_AW = info.get("bus_aw", 16)
+        if not isinstance(BUS_AW, int) or isinstance(BUS_AW, bool) or not 1 <= BUS_AW <= 32:
+            _error("info.bus_aw must be an integer from 1 through 32.")
+        INT_REG_OFF = info.get("irq_reg_offset", 0xFF00)
+        FIFO_REG_OFF = info.get("fifo_reg_offset", 0xFE00)
+        for key, value in (("irq_reg_offset", INT_REG_OFF), ("fifo_reg_offset", FIFO_REG_OFF)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0 or value % 4:
+                _error(f"info.{key} must be a non-negative, 32-bit-aligned integer.")
+        CLK_GATE_OFF = INT_REG_OFF + 0x10
+        IC_OFF, RIS_OFF, IM_OFF, MIS_OFF = (0x0C + INT_REG_OFF, 0x08 + INT_REG_OFF, INT_REG_OFF, 0x04 + INT_REG_OFF)
+        FLUSH_OFF, THRESHOLD_OFF, LEVEL_OFF = (0x8 + FIFO_REG_OFF, 0x4 + FIFO_REG_OFF, FIFO_REG_OFF)
+
+        validate_ip_config(bus_type, is_dft=args.dft)
+        address_limit = 1 << BUS_AW
+        if IP["flags"] and INT_REG_OFF + 0x10 > address_limit:
+            _error(f"The configured IRQ register window at 0x{INT_REG_OFF:X} does not fit in the {BUS_AW}-bit bus address space.")
+        if IP["fifos"]:
+            last_fifo_flush_end = FLUSH_OFF + 0x10 * (len(IP["fifos"]) - 1) + 4
+            if last_fifo_flush_end > address_limit:
+                _error(f"The configured FIFO register window at 0x{FIFO_REG_OFF:X} does not fit in the {BUS_AW}-bit bus address space.")
+        if _clock_gated() and CLK_GATE_OFF + 4 > address_limit:
+            _error(f"The configured GCLK register at 0x{CLK_GATE_OFF:X} does not fit in the {BUS_AW}-bit bus address space.")
+        IP["registers"].sort(key=lambda reg: reg["offset"])
+        if args.check:
+            print(f"Configuration OK: {args.config}")
+            return 0
+
+        if args.md:
+            generator = print_md_tables
+        elif args.ch:
+            generator = print_reg_def
+        elif args.tb:
+            generator = lambda: print_tb(bus_type)
+        else:
+            generator = lambda: print_bus_wrapper(bus_type, is_dft=args.dft)
+
+        if args.output:
+            output_path = Path(args.output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with output_path.open("w", encoding="utf-8", newline="\n") as output_stream:
+                with redirect_stdout(output_stream):
+                    generator()
+        else:
+            generator()
+        return 0
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        if args.debug:
+            raise
+        print(f"ERROR: unexpected {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("Re-run with --debug to see the traceback.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
