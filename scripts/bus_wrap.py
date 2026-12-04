@@ -867,8 +867,8 @@ def print_md_tables():
         print("| Port | Direction | Width | Description |")
         print("|---|---|---:|---|")
         for port in IP["ports"]:
-            the_param_default = _param_default(port[‘width’], f’ports.{port[“name”]}.width’)
-            print(f”| {port[‘name’]) | {port[‘direction’]} | {the_param_default} | {port.get(‘description’, ‘’)} |”)
+            the_param_default = _param_default(port['width'], f'ports.{port["name"]}.width')
+            print(f"| {port['name']}) | {port['direction']} | {the_param_default} | {port.get('description', '')} |")
     if IP.get("external_interface"):
         print("\n## External interfaces\n")
         print("| Name | IP port | Direction | Width | Description |")
